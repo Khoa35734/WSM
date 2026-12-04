@@ -333,7 +333,8 @@ bool ppm_file_to_bmp_bytes(const std::string& ppm_path, std::vector<uint8_t>& ou
     if (magic != "P6" || width <= 0 || height <= 0 || width > 4096 || height > 4096 || maxval != 255) {
         return false;
     }
-    f.get(); // consume single whitespace byte after maxval
+    int sep = f.get(); // consume single whitespace byte (handle CRLF headers safely)
+    if (sep == '\r' && f.peek() == '\n') f.get();
 
     size_t rgb_size = static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
     std::vector<uint8_t> rgb(rgb_size);

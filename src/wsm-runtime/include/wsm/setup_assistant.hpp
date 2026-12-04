@@ -13,4 +13,16 @@ inline bool setup_action_clickable(SetupAssistantStep step) {
 inline bool welcome_restart_due(bool new_install, bool already_attempted, int stable_seconds) {
     return new_install && !already_attempted && stable_seconds >= 120;
 }
+
+// Centered Setup Assistant card geometry (language- and minor-build-independent).
+// width == 0 means no card was detected.
+struct SetupCard { int x = 0, y = 0, width = 0, height = 0; };
+SetupCard detect_setup_card(const uint8_t* rgb, int width, int height);
+bool same_setup_card(const SetupCard& a, const SetupCard& b);
+bool setup_card_means_finished(const SetupCard& now, const SetupCard& previous,
+                               int screen_width, int screen_height,
+                               bool terminal_on_screen,
+                               uint64_t total_disk_bytes, uint64_t grown_bytes,
+                               uint64_t recent_growth_bytes, int recent_window_s,
+                               int stable_seconds);
 }

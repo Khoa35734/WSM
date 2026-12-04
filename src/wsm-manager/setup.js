@@ -221,7 +221,10 @@ async function poll() {
   document.getElementById("eta").textContent = s.title || "Working";
   document.getElementById("detail").textContent = s.detail || "";
   // Recovery and first-run choices are handled automatically by the runtime.
-  const phasePct = s.state === "downloading" ? 8 : s.state === "installing" ? 58 : s.state === "first_boot" ? 93 : s.state === "finishing" ? 97 : pct;
+  const phasePct = s.state === "downloading" ? 8
+    : s.state === "installing" ? (pct >= 92 ? 80 : 58)
+    : s.state === "first_boot" ? (pct >= 96 ? 96 : 84)
+    : s.state === "finishing" ? 97 : pct;
   document.querySelectorAll("#phases li").forEach((li, i, all) => {
     const at = +li.dataset.at, next = i + 1 < all.length ? +all[i + 1].dataset.at : 101;
     li.classList.toggle("done", phasePct >= next || s.state === "ready");

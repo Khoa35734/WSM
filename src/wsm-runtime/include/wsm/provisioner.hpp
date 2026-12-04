@@ -10,6 +10,7 @@
 // after `diskutil info` confirms that name is a mounted, writable volume. (Guessing
 // /Volumes/Untitled is what made the old script install "at base path /" and fail with
 // "can't create the folder //Install.XXXX".)
+#include "wsm/setup_resume.hpp"
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -83,6 +84,7 @@ private:
     // helpers
     int reims(const std::string& args, std::string* out = nullptr) const;
     bool vm_running() const;
+    GuestQmpState vm_qmp_state(std::string* raw_out = nullptr) const;
     bool screen_dump(std::vector<uint8_t>& rgb, int& w, int& h) const;
     double screen_fraction_nonblack() const;
     bool open_recovery_terminal();
