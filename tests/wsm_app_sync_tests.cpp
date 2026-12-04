@@ -6,6 +6,7 @@
 #include "wsm/qemu_extra_args.hpp"
 #include "wsm/recovery_script.hpp"
 #include "wsm/setup_resume.hpp"
+#include "wsm/sign_in_probe.hpp"
 #include "wsm/diagnostic_output.hpp"
 #include "wsm/reims_registry.hpp"
 #include "wsm/ssh_private_key.hpp"
@@ -98,6 +99,16 @@ int main() {
     const auto wide_frame = make_card_frame(1920, 1080, 1700, 900);
     const auto wide_card = detect_setup_card(wide_frame.data(), 1920, 1080);
     CHECK(!setup_card_means_finished(wide_card, wide_card, 1920, 1080, false, 32 * kGiB, 12 * kGiB, 0, 300, 300));
+    CHECK(signin_desktop_restart_due(true, false, 150));
+    CHECK(!signin_desktop_restart_due(true, false, 149));
+    CHECK(!signin_desktop_restart_due(false, false, 500));
+    CHECK(!signin_desktop_restart_due(true, true, 500));
+    CHECK(classify_ssh_failure(255, "ssh: connect to host 127.0.0.1 port 2222: Connection refused") == SignInBlocker::PortUnreachable);
+    CHECK(classify_ssh_failure(255, "kex_exchange_identification: Connection closed by remote host") == SignInBlocker::PortUnreachable);
+    CHECK(classify_ssh_failure(255, "wsm@127.0.0.1: Permission denied (publickey,password).") == SignInBlocker::AuthRejected);
+    CHECK(sign_in_blocker_message(SignInBlocker::MissingKey).find("SSH key") != std::string::npos);
+    CHECK(sign_in_blocker_message(SignInBlocker::SudoRejected, "sudo: a password is required").find("sudo") != std::string::npos);
+    CHECK(sign_in_blocker_message(SignInBlocker::DesktopNotReady, "console=root").find("Setup Assistant") != std::string::npos);
     CHECK(setup_memory_mib(8077) == 4096);
     CHECK(qemu_extra_arg("dir=C:/Users/Alice Smith/payload") == "'dir=C:/Users/Alice Smith/payload'");
     CHECK(qemu_extra_arg("O'Neil") == "'O'\\''Neil'");
