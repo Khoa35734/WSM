@@ -52,25 +52,32 @@ int main() {
               << " Vulkan=" << gpu.vulkan_api_major << "." << gpu.vulkan_api_minor << "." << gpu.vulkan_api_patch
               << " Win32ExtMem=" << gpu.ext_external_memory_win32 << "\n";
 
+    const auto test_root = std::filesystem::temp_directory_path() / ("wsm-core-test-" + std::to_string(GetCurrentProcessId()));
+    const auto shared_dir = test_root / "runtime" / "shared";
+    const auto tmp_dir = test_root / "cache" / "tmp";
+    std::filesystem::create_directories(shared_dir);
+    std::filesystem::create_directories(tmp_dir);
+
     std::cout << "[test] 4. SharedFolderManager path traversal security...\n";
     wsm::services::SharedFolderManager sfm;
     std::string err;
     WSM_CHECK(!sfm.add_mapping({"bad", "C:\\", "/Volumes/C", false}, err)); // Must block C:\ root
-    WSM_CHECK(sfm.add_mapping({"shared", "F:\\WSM\\runtime\\shared", "/Volumes/WSM-Shared", false}, err));
+    WSM_CHECK(sfm.add_mapping({"shared", shared_dir.string(), "/Volumes/WSM-Shared", false}, err));
     std::string resolved;
     WSM_CHECK(sfm.resolve_safe_host_path("shared", "docs/readme.txt", resolved));
     WSM_CHECK(!sfm.resolve_safe_host_path("shared", "../../Windows/System32", resolved)); // Must block traversal
 
     std::cout << "[test] 5. Mach-O x86_64 & ARM64 & Universal header parser...\n";
-    std::filesystem::create_directories("F:\\WSM\\cache\\tmp");
     auto write_u32s = [](const std::string& p, const std::vector<uint32_t>& words) {
         std::ofstream f(p, std::ios::binary | std::ios::trunc);
         f.write(reinterpret_cast<const char*>(words.data()), words.size() * sizeof(uint32_t));
     };
-    write_u32s("F:\\WSM\\cache\\tmp\\test_x64.macho", {0xFEEDFACFu, 0x01000007u});
-    write_u32s("F:\\WSM\\cache\\tmp\\test_arm64.macho", {0xFEEDFACFu, 0x0100000Cu});
-    WSM_CHECK(wsm::runtime::inspect_macho_architecture("F:\\WSM\\cache\\tmp\\test_x64.macho") == wsm::runtime::BinaryArch::X86_64);
-    WSM_CHECK(wsm::runtime::inspect_macho_architecture("F:\\WSM\\cache\\tmp\\test_arm64.macho") == wsm::runtime::BinaryArch::Arm64);
+    const auto x64_macho = (tmp_dir / "test_x64.macho").string();
+    const auto arm64_macho = (tmp_dir / "test_arm64.macho").string();
+    write_u32s(x64_macho, {0xFEEDFACFu, 0x01000007u});
+    write_u32s(arm64_macho, {0xFEEDFACFu, 0x0100000Cu});
+    WSM_CHECK(wsm::runtime::inspect_macho_architecture(x64_macho) == wsm::runtime::BinaryArch::X86_64);
+    WSM_CHECK(wsm::runtime::inspect_macho_architecture(arm64_macho) == wsm::runtime::BinaryArch::Arm64);
 
     std::cout << "[test] 6. VK -> macOS keycode translation...\n";
     WSM_CHECK(wsm::compositor::vk_to_mac_keycode('A') == 0x00);
@@ -173,13 +180,17 @@ int main() {
             0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A,
             0,0,0,0, 0,0,0,0
         };
-        std::ofstream f("F:\\WSM\\cache\\tmp\\test.icns", std::ios::binary | std::ios::trunc);
+        const auto test_icns = (tmp_dir / "test.icns").string();
+        const auto test_ico = (tmp_dir / "test.ico").string();
+        std::ofstream f(test_icns, std::ios::binary | std::ios::trunc);
         f.write(reinterpret_cast<const char*>(icns.data()), icns.size());
         f.close();
-        WSM_CHECK(wsm::runtime::convert_icns_to_ico("F:\\WSM\\cache\\tmp\\test.icns", "F:\\WSM\\cache\\tmp\\test.ico"));
-        WSM_CHECK(std::filesystem::file_size("F:\\WSM\\cache\\tmp\\test.ico") == 22 + 16);
+        WSM_CHECK(wsm::runtime::convert_icns_to_ico(test_icns, test_ico));
+        WSM_CHECK(std::filesystem::file_size(test_ico) == 22 + 16);
     }
 
+    std::error_code cleanup_ec;
+    std::filesystem::remove_all(test_root, cleanup_ec);
     std::cout << "[test] ALL 8 CORE & INTEGRATION TESTS PASSED!\n";
     return 0;
 }
