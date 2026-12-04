@@ -237,7 +237,7 @@ bool create_app_start_menu_shortcut(const std::string& app_name,
     // Start menu and an icon on the Desktop, both with the app's real icon.
     const auto programs = known_folder(FOLDERID_Programs), desktop = known_folder(FOLDERID_Desktop);
     bool ok = create_app_shortcuts_in(app_name, bundle_id, ico_path, programs, desktop, out_lnk_path);
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, nullptr, nullptr);
     return ok;
 }
 
@@ -253,7 +253,7 @@ void remove_app_shortcuts(const std::string& app_name, const std::string& bundle
             }
         }
     });
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, nullptr, nullptr);
 }
 
 bool register_windows_shell_associations(const std::string& wsm_exe_path, std::string& err) {
@@ -274,7 +274,7 @@ bool register_windows_shell_associations(const std::string& wsm_exe_path, std::s
             return false;
         }
     }
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, nullptr, nullptr);
     return true;
 }
 

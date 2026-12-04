@@ -58,6 +58,7 @@ target_link_libraries(WsmManager PRIVATE
 
 # Target of every Mac app's Start menu / Desktop shortcut (GUI subsystem: no console flash).
 add_executable(wsmlaunch WIN32 src/wsm_app_launcher.cpp)
+target_include_directories(wsmlaunch PRIVATE "${CMAKE_SOURCE_DIR}/src/wsm-core/include")
 target_link_libraries(wsmlaunch PRIVATE ws2_32 shell32)
 
 # App icon: compiled with rc.exe directly (the Ninja RC rule passes "-I dir", which this rc rejects).

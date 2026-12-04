@@ -15,6 +15,8 @@
 
 #include <atomic>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 
@@ -31,7 +33,12 @@ namespace {
 ComPtr<ICoreWebView2Controller> g_controller;
 ComPtr<ICoreWebView2> g_webview;
 std::atomic<bool> g_password_busy{false};
+std::atomic<bool> g_polling_wsmd{false};
+std::atomic<bool> g_navigating_to_daemon{false};
+uint16_t g_daemon_port = wsm::core::kDefaultDaemonPort;
+
 constexpr UINT kPasswordResult = WM_APP + 42;
+constexpr UINT kWsmdPollResult = WM_APP + 43;
 struct PasswordResult { bool ok; std::string error; };
 
 std::wstring utf8_to_wide(const std::string& s) {
@@ -55,6 +62,20 @@ std::wstring json_string(const std::wstring& value) {
     return out + L"\"";
 }
 
+std::wstring html_escape(const std::string& s) {
+    std::wstring out;
+    for (wchar_t c : utf8_to_wide(s)) {
+        switch (c) {
+            case L'&': out += L"&amp;"; break;
+            case L'<': out += L"&lt;"; break;
+            case L'>': out += L"&gt;"; break;
+            case L'"': out += L"&quot;"; break;
+            default: out += c; break;
+        }
+    }
+    return out;
+}
+
 void send_password_result(const wchar_t* action, bool ok, const std::string& value) {
     if (!g_webview) return;
     std::wstring json = L"{\"type\":\"runtimePassword\",\"action\":" + json_string(action) +
@@ -63,21 +84,44 @@ void send_password_result(const wchar_t* action, bool ok, const std::string& val
     g_webview->PostWebMessageAsJson(json.c_str());
 }
 
-bool is_wsmd_listening() {
-    WSADATA wsa{};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+bool probe_wsmd_port(uint16_t port) {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return false;
+    DWORD to = 400;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
     bool ok = false;
-    if (s != INVALID_SOCKET) {
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(17421);
-        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-        ok = (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
-        closesocket(s);
+    if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+        static constexpr const char req[] = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        send(s, req, static_cast<int>(sizeof(req) - 1), 0);
+        std::string resp;
+        char buf[512];
+        int n = 0;
+        while ((n = recv(s, buf, sizeof(buf), 0)) > 0) {
+            resp.append(buf, static_cast<size_t>(n));
+            if (resp.size() >= 1024) break;
+        }
+        ok = resp.find("\"service\":\"wsmd\"") != std::string::npos;
     }
-    WSACleanup();
+    closesocket(s);
     return ok;
+}
+
+bool is_wsmd_healthy(uint16_t& out_port) {
+    const uint16_t configured = wsm::core::resolve_daemon_port();
+    if (probe_wsmd_port(configured)) {
+        out_port = configured;
+        return true;
+    }
+    if (configured != wsm::core::kDefaultDaemonPort && probe_wsmd_port(wsm::core::kDefaultDaemonPort)) {
+        out_port = wsm::core::kDefaultDaemonPort;
+        return true;
+    }
+    return false;
 }
 
 std::wstring exe_dir() {
@@ -86,8 +130,7 @@ std::wstring exe_dir() {
     return std::filesystem::path(buf).parent_path().wstring();
 }
 
-void ensure_wsmd_running() {
-    if (is_wsmd_listening()) return;
+void start_wsmd_process() {
     std::wstring wsmd_path = exe_dir() + L"\\wsmd.exe";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -96,11 +139,90 @@ void ensure_wsmd_running() {
                        CREATE_NO_WINDOW, nullptr, exe_dir().c_str(), &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
-        for (int i = 0; i < 40; ++i) {
-            Sleep(80);
-            if (is_wsmd_listening()) break;
+    }
+}
+
+void navigate_to_app() {
+    if (!g_webview) return;
+    const bool ready = std::filesystem::exists(wsm::core::resolve_wsm_root() + "\\runtime\\config\\runtime-ready.json");
+    std::wstring url = L"http://127.0.0.1:" + std::to_wstring(g_daemon_port) + (ready ? L"/" : L"/setup");
+    if (ready && wcsstr(GetCommandLineW(), L"--settings")) url += L"#settings";
+    g_navigating_to_daemon = true;
+    g_webview->Navigate(url.c_str());
+}
+
+void show_starting_screen() {
+    if (!g_webview) return;
+    g_navigating_to_daemon = false;
+    static constexpr const wchar_t kHtml[] =
+        L"<!doctype html><html><head><meta charset='utf-8'><style>"
+        L"body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;"
+        L"background:#10121a;color:#f3f5fb;font:15px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;}"
+        L".box{text-align:center;max-width:420px;padding:32px;}"
+        L".spin{width:28px;height:28px;margin:0 auto 18px;border:3px solid rgba(255,255,255,.14);"
+        L"border-top-color:#3156ff;border-radius:50%;animation:r .9s linear infinite;}"
+        L"@keyframes r{to{transform:rotate(360deg)}}"
+        L"h2{margin:0 0 8px;font-size:18px;font-weight:600;}"
+        L"p{margin:0;color:#9aa3b2;font-size:13px;}"
+        L"</style></head><body><div class='box'><div class='spin'></div>"
+        L"<h2>Starting WSM service&hellip;</h2>"
+        L"<p>Preparing the local runtime daemon. This window will open automatically.</p>"
+        L"</div></body></html>";
+    g_webview->NavigateToString(kHtml);
+}
+
+void show_startup_error_screen() {
+    if (!g_webview) return;
+    g_navigating_to_daemon = false;
+    std::string tail;
+    {
+        std::ifstream f(std::filesystem::path(wsm::core::resolve_wsm_root()) / "logs" / "wsmd.log", std::ios::binary);
+        if (f) {
+            tail.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            if (tail.size() > 1500) tail = tail.substr(tail.size() - 1500);
         }
     }
+    const std::wstring log_block = tail.empty()
+        ? L"No entries recorded in logs\\wsmd.log."
+        : html_escape(tail);
+    const std::wstring html =
+        L"<!doctype html><html><head><meta charset='utf-8'><style>"
+        L"body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;"
+        L"background:#10121a;color:#f3f5fb;font:14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;}"
+        L".card{max-width:560px;padding:28px 32px;background:#171a24;border:1px solid rgba(255,255,255,.08);border-radius:12px;}"
+        L"h2{margin:0 0 8px;font-size:18px;font-weight:600;}"
+        L"p{margin:0 0 14px;color:#b2bac9;}"
+        L"pre{margin:0 0 18px;padding:12px;background:#0d0f16;border-radius:8px;color:#cbd3e0;font-size:12px;"
+        L"white-space:pre-wrap;word-break:break-word;max-height:180px;overflow:auto;}"
+        L"button{background:#3156ff;color:#fff;border:0;border-radius:8px;padding:9px 18px;font:600 13px inherit;cursor:pointer;}"
+        L"button:hover{background:#2747d9;}"
+        L"</style></head><body><div class='card'>"
+        L"<h2>WSM background service did not respond</h2>"
+        L"<p><code>wsmd.exe</code> did not start listening on localhost within 30 seconds. "
+        L"Check if security software blocked it or retry below.</p>"
+        L"<pre>" + log_block + L"</pre>"
+        L"<button onclick=\"window.chrome.webview.postMessage('wsmd:retry')\">Retry</button>"
+        L"</div></body></html>";
+    g_webview->NavigateToString(html.c_str());
+}
+
+void start_wsmd_waiter(HWND hwnd) {
+    if (g_polling_wsmd.exchange(true)) return;
+    show_starting_screen();
+    std::thread([hwnd] {
+        start_wsmd_process();
+        uint16_t port = wsm::core::kDefaultDaemonPort;
+        bool ok = false;
+        for (int i = 0; i < 200; ++i) {
+            if (is_wsmd_healthy(port)) {
+                ok = true;
+                break;
+            }
+            if (i == 33) start_wsmd_process();
+            Sleep(150);
+        }
+        PostMessageW(hwnd, kWsmdPollResult, static_cast<WPARAM>(port), ok ? 1 : 0);
+    }).detach();
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -109,6 +231,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             auto* result = reinterpret_cast<PasswordResult*>(lParam);
             g_password_busy = false;
             if (result) { send_password_result(L"set", result->ok, result->error); delete result; }
+            return 0;
+        }
+        case kWsmdPollResult: {
+            g_polling_wsmd = false;
+            if (lParam != 0) {
+                g_daemon_port = static_cast<uint16_t>(wParam);
+                navigate_to_app();
+            } else {
+                show_startup_error_screen();
+            }
             return 0;
         }
         case WM_SIZE:
@@ -137,8 +269,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-
-    ensure_wsmd_running();
+    WSADATA wsa{};
+    const bool wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -162,6 +294,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         nullptr, nullptr, hInstance, nullptr
     );
     if (!hwnd) {
+        if (wsa_ok) WSACleanup();
         CoUninitialize();
         return 1;
     }
@@ -208,9 +341,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                             // Transparent WebView so the window's Mica backdrop shows through.
                             ComPtr<ICoreWebView2Controller2> c2;
                             if (SUCCEEDED(g_controller.As(&c2))) c2->put_DefaultBackgroundColor({0, 0, 0, 0});
-                            const bool ready = std::filesystem::exists(wsm::core::resolve_wsm_root() + "\\runtime\\config\\runtime-ready.json");
-                            std::wstring url = ready ? L"http://127.0.0.1:17421/" : L"http://127.0.0.1:17421/setup";
-                            if (ready && wcsstr(GetCommandLineW(), L"--settings")) url += L"#settings";
+
+                            g_webview->add_NavigationCompleted(
+                                Callback<ICoreWebView2NavigationCompletedEventHandler>(
+                                    [hwnd](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
+                                        BOOL success = TRUE;
+                                        COREWEBVIEW2_WEB_ERROR_STATUS status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                                        if (args && SUCCEEDED(args->get_IsSuccess(&success)) && !success &&
+                                            g_navigating_to_daemon.load()) {
+                                            args->get_WebErrorStatus(&status);
+                                            if (status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) {
+                                                start_wsmd_waiter(hwnd);
+                                            }
+                                        }
+                                        return S_OK;
+                                    }).Get(),
+                                nullptr);
+
                             // Drag and drop: the page posts dropped files ("install"); a web page
                             // can't see file paths, so the host reads them and hands them back.
                             g_webview->add_WebMessageReceived(
@@ -220,45 +367,52 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                                         std::wstring source;
                                         if (SUCCEEDED(args->get_Source(&raw_source)) && raw_source) source = raw_source;
                                         CoTaskMemFree(raw_source);
-                                        const std::wstring allowed = L"http://127.0.0.1:17421/";
+                                        const std::wstring allowed = L"http://127.0.0.1:" + std::to_wstring(g_daemon_port) + L"/";
                                         const bool trusted = source == allowed || source.rfind(allowed + L"#", 0) == 0;
+                                        const bool local_splash = source == L"about:blank";
                                         LPWSTR raw_message = nullptr;
-                                        if (trusted && SUCCEEDED(args->TryGetWebMessageAsString(&raw_message)) && raw_message) {
+                                        if (SUCCEEDED(args->TryGetWebMessageAsString(&raw_message)) && raw_message) {
                                             std::wstring message(raw_message); CoTaskMemFree(raw_message);
-                                            if (message == L"runtime-password:capabilities") {
-                                                send_password_result(L"capabilities", true, "");
+                                            if (local_splash && message == L"wsmd:retry") {
+                                                start_wsmd_waiter(hwnd);
                                                 return S_OK;
                                             }
-                                            if (message == L"runtime-password:get") {
-                                                std::string password, error;
-                                                bool ok = !g_password_busy && wsm::runtime::read_runtime_password(wsm::core::resolve_wsm_root(), password, error);
-                                                if (g_password_busy) error = "A password change is in progress.";
-                                                send_password_result(L"get", ok, ok ? password : error);
-                                                return S_OK;
-                                            }
-                                            const std::wstring prefix = L"runtime-password:set:";
-                                            if (message.rfind(prefix, 0) == 0) {
-                                                std::wstring proposed = message.substr(prefix.size());
-                                                std::string password;
-                                                for (wchar_t c : proposed) {
-                                                    if (c < 32 || c > 126) { send_password_result(L"set", false, "Use standard printable characters without line breaks."); return S_OK; }
-                                                    password.push_back(static_cast<char>(c));
+                                            if (trusted) {
+                                                if (message == L"runtime-password:capabilities") {
+                                                    send_password_result(L"capabilities", true, "");
+                                                    return S_OK;
                                                 }
-                                                if (g_password_busy.exchange(true)) { send_password_result(L"set", false, "A password change is already in progress."); return S_OK; }
-                                                const std::string root = wsm::core::resolve_wsm_root();
-                                                std::thread([hwnd, root, password] {
-                                                    auto* result = new PasswordResult{};
-                                                    try {
-                                                        result->ok = wsm::runtime::change_runtime_password(root, password, result->error);
-                                                    } catch (...) {
-                                                        result->ok = false;
-                                                        result->error = "The password change stopped unexpectedly. Check the runtime and any pending password file before retrying.";
+                                                if (message == L"runtime-password:get") {
+                                                    std::string password, error;
+                                                    bool ok = !g_password_busy && wsm::runtime::read_runtime_password(wsm::core::resolve_wsm_root(), password, error);
+                                                    if (g_password_busy) error = "A password change is in progress.";
+                                                    send_password_result(L"get", ok, ok ? password : error);
+                                                    return S_OK;
+                                                }
+                                                const std::wstring prefix = L"runtime-password:set:";
+                                                if (message.rfind(prefix, 0) == 0) {
+                                                    std::wstring proposed = message.substr(prefix.size());
+                                                    std::string password;
+                                                    for (wchar_t c : proposed) {
+                                                        if (c < 32 || c > 126) { send_password_result(L"set", false, "Use standard printable characters without line breaks."); return S_OK; }
+                                                        password.push_back(static_cast<char>(c));
                                                     }
-                                                    if (!PostMessageW(hwnd, kPasswordResult, 0, reinterpret_cast<LPARAM>(result))) delete result;
-                                                }).detach();
-                                                return S_OK;
+                                                    if (g_password_busy.exchange(true)) { send_password_result(L"set", false, "A password change is already in progress."); return S_OK; }
+                                                    const std::string root = wsm::core::resolve_wsm_root();
+                                                    std::thread([hwnd, root, password] {
+                                                        auto* result = new PasswordResult{};
+                                                        try {
+                                                            result->ok = wsm::runtime::change_runtime_password(root, password, result->error);
+                                                        } catch (...) {
+                                                            result->ok = false;
+                                                            result->error = "The password change stopped unexpectedly. Check the runtime and any pending password file before retrying.";
+                                                        }
+                                                        if (!PostMessageW(hwnd, kPasswordResult, 0, reinterpret_cast<LPARAM>(result))) delete result;
+                                                    }).detach();
+                                                    return S_OK;
+                                                }
                                             }
-                                        } else if (raw_message) CoTaskMemFree(raw_message);
+                                        }
                                         ComPtr<ICoreWebView2WebMessageReceivedEventArgs2> a2;
                                         ComPtr<ICoreWebView2ObjectCollectionView> objs;
                                         if (FAILED(ComPtr<ICoreWebView2WebMessageReceivedEventArgs>(args).As(&a2)) ||
@@ -283,7 +437,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                                         return S_OK;
                                     }).Get(),
                                 nullptr);
-                            g_webview->Navigate(url.c_str());
+
+                            if (is_wsmd_healthy(g_daemon_port)) {
+                                navigate_to_app();
+                            } else {
+                                start_wsmd_waiter(hwnd);
+                            }
                             return S_OK;
                         }
                     ).Get()
@@ -301,6 +460,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
     g_webview.Reset();
     g_controller.Reset();
+    if (wsa_ok) WSACleanup();
     CoUninitialize();
     return 0;
 }

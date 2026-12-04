@@ -157,6 +157,43 @@ std::string pick_storage_folder() {
 
 std::atomic<bool> g_running{true};
 
+void wsmd_log(const std::string& root, const std::string& line) {
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(root) / "logs", ec);
+    std::ofstream f(std::filesystem::path(root) / "logs" / "wsmd.log", std::ios::app);
+    if (!f) return;
+    SYSTEMTIME st; GetLocalTime(&st);
+    char ts[32]; snprintf(ts, sizeof(ts), "%02d:%02d:%02d ", st.wHour, st.wMinute, st.wSecond);
+    f << ts << line << "\n";
+}
+
+bool is_existing_wsmd_alive(uint16_t port) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return false;
+    DWORD to = 400;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&to), sizeof(to));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    bool alive = false;
+    if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+        static constexpr const char req[] = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        send(s, req, static_cast<int>(sizeof(req) - 1), 0);
+        std::string resp;
+        char buf[512];
+        int n = 0;
+        while ((n = recv(s, buf, sizeof(buf), 0)) > 0) {
+            resp.append(buf, static_cast<size_t>(n));
+            if (resp.size() >= 1024) break;
+        }
+        alive = resp.find("\"service\":\"wsmd\"") != std::string::npos;
+    }
+    closesocket(s);
+    return alive;
+}
+
 BOOL WINAPI console_ctrl_handler(DWORD) {
     g_running.store(false);
     return TRUE;
@@ -544,9 +581,53 @@ int main() {
         std::filesystem::create_directories(registry_dir, ec);
         if (ec || !SetEnvironmentVariableA("REIMS_CTL_CONFIG_DIR", registry_dir.string().c_str())) {
             std::cerr << "[wsmd] Failed to configure the isolated runtime registry\n";
+            wsmd_log(wsm_root, "Failed to configure isolated runtime registry");
+            WSACleanup();
             return 1;
         }
     }
+
+    const uint16_t saved_port = wsm::core::resolve_daemon_port(wsm_root);
+    if (is_existing_wsmd_alive(saved_port) ||
+        (saved_port != wsm::core::kDefaultDaemonPort && is_existing_wsmd_alive(wsm::core::kDefaultDaemonPort))) {
+        wsmd_log(wsm_root, "wsmd already running; exiting duplicate instance");
+        WSACleanup();
+        return 0;
+    }
+
+    SOCKET listen_sock = INVALID_SOCKET;
+    uint16_t bound_port = 0;
+    std::string bind_errors;
+    for (uint16_t candidate : wsm::core::kCandidateDaemonPorts) {
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) {
+            bind_errors += " port " + std::to_string(candidate) + ": socket()=" + std::to_string(WSAGetLastError());
+            continue;
+        }
+        // Prevent child processes (QEMU, reims-ctl, 7z) from inheriting the HTTP listen socket!
+        SetHandleInformation(reinterpret_cast<HANDLE>(s), HANDLE_FLAG_INHERIT, 0);
+        int excl = 1;
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(candidate);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 && listen(s, 16) == 0) {
+            listen_sock = s;
+            bound_port = candidate;
+            break;
+        }
+        bind_errors += " port " + std::to_string(candidate) + ": wsa=" + std::to_string(WSAGetLastError());
+        closesocket(s);
+    }
+    if (listen_sock == INVALID_SOCKET) {
+        wsmd_log(wsm_root, "Failed to bind any localhost port:" + bind_errors);
+        std::cerr << "[wsmd] Failed to bind any localhost port:" << bind_errors << "\n";
+        WSACleanup();
+        return 1;
+    }
+    wsm::core::save_daemon_port(bound_port, wsm_root);
+    wsmd_log(wsm_root, "Listening early on http://127.0.0.1:" + std::to_string(bound_port));
     const std::string ui_dir = std::filesystem::exists(wsm_root + "\\src\\wsm-manager\\index.html")
         ? (wsm_root + "\\src\\wsm-manager")
         : (wsm_root + "\\ui");
@@ -659,15 +740,18 @@ int main() {
         RegCloseKey(run);
         return result == ERROR_SUCCESS;
     };
-    // Register file associations; automatic startup is an explicit user preference.
+    // Register file associations asynchronously so shell notifications never delay startup;
+    // automatic startup is an explicit user preference.
     {
         wchar_t me[MAX_PATH]{};
         GetModuleFileNameW(nullptr, me, MAX_PATH);
         std::string bin = std::filesystem::path(me).parent_path().string();
         std::string launcher = bin + "\\wsmlaunch.exe";
-        std::string assoc_err;
-        wsm::runtime::register_windows_shell_associations(launcher, assoc_err);
         configure_startup(std::filesystem::exists(auto_start_file));
+        std::thread([launcher] {
+            std::string assoc_err;
+            wsm::runtime::register_windows_shell_associations(launcher, assoc_err);
+        }).detach();
     }
 
     std::atomic<bool> app_scan_busy{false};
@@ -863,30 +947,7 @@ int main() {
         shared_folders.add_mapping({"default", wsm::core::resolve_wsm_root() + "\\runtime\\shared", "/Volumes/WSM-Shared", false}, sf_err);
     }
 
-    SOCKET listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (listen_sock == INVALID_SOCKET) {
-        std::cerr << "[wsmd] Failed to create listen socket\n";
-        return 1;
-    }
-
-    // Prevent child processes (QEMU, reims-ctl, 7z) from inheriting the HTTP listen socket!
-    SetHandleInformation(reinterpret_cast<HANDLE>(listen_sock), HANDLE_FLAG_INHERIT, 0);
-    int excl = 1;
-    setsockopt(listen_sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(17421);
-    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-
-    if (bind(listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        listen(listen_sock, 16) != 0) {
-        std::cerr << "[wsmd] Failed to bind 127.0.0.1:17421\n";
-        closesocket(listen_sock);
-        return 1;
-    }
-
-    std::cout << "[wsmd] WSM Runtime Daemon listening on http://127.0.0.1:17421\n";
+    std::cout << "[wsmd] WSM Runtime Daemon listening on http://127.0.0.1:" << bound_port << "\n";
 
     std::mutex api_mutex;
     while (g_running.load()) {
