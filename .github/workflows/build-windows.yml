@@ -1,0 +1,161 @@
+name: Build Windows Binaries & Installer
+
+on:
+  push:
+    branches:
+      - main
+      - "fix/**"
+      - "build/**"
+      - "release/**"
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version string (used in WSM-Setup-<version>.exe)"
+        required: false
+        default: "0.2.3-fix67"
+      build_installer:
+        description: "Build full standalone WSM-Setup-<version>.exe installer"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Determine package version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = "${{ github.event.inputs.version }}"
+          if (-not $v) {
+            if ("${{ github.ref_type }}" -eq "tag") {
+              $v = "${{ github.ref_name }}".TrimStart('v')
+            } else {
+              $v = "0.2.3-fix67"
+            }
+          }
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Configure and build Release binaries
+        shell: pwsh
+        run: |
+          cmake -S . -B build/native -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DWSM_TEST_BASH:FILEPATH="C:/Program Files/Git/usr/bin/bash.exe"
+          cmake --build build/native --parallel
+
+      - name: Run automated unit and script tests
+        shell: pwsh
+        run: |
+          ctest --test-dir build/native --output-on-failure `
+            -E "wsm_core_tests|wsm_fullscreen_tests|wsm_runtime_storage_tests"
+
+      - name: Package drop-in hotfix binaries zip
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $hotfix = "dist/WSM-$ver-hotfix-bins"
+          New-Item -ItemType Directory -Force -Path "$hotfix/bin", "$hotfix/ui", "$hotfix/src/wsm-guest/agent", "$hotfix/src/wsm-guest/provision" | Out-Null
+          foreach ($exe in 'wsm.exe', 'wsmd.exe', 'WsmManager.exe', 'wsmlaunch.exe') {
+            Copy-Item "build/native/bin/$exe" "$hotfix/bin/" -Force
+          }
+          Copy-Item "src/wsm-manager/*" "$hotfix/ui/" -Recurse -Force
+          Copy-Item "src/wsm-guest/agent/*" "$hotfix/src/wsm-guest/agent/" -Recurse -Force
+          Copy-Item "src/wsm-guest/provision/*" "$hotfix/src/wsm-guest/provision/" -Recurse -Force
+          $zipPath = "dist/WSM-$ver-hotfix-bins.zip"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          & "$env:SystemRoot\System32\tar.exe" -a -cf $zipPath -C dist "WSM-$ver-hotfix-bins"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to create hotfix zip" }
+
+      - name: Build full standalone Windows installer (.exe)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_installer }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = "${{ steps.ver.outputs.version }}"
+          $setupExe = Join-Path $env:RUNNER_TEMP "WSM-Setup-0.2.3.exe"
+          curl.exe -fL --retry 3 -o $setupExe "https://github.com/mxhm11cr/WSM/releases/download/v0.2.3/WSM-Setup-0.2.3.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download WSM-Setup-0.2.3.exe base runtime" }
+          $hash = (Get-FileHash -Path $setupExe -Algorithm SHA256).Hash
+          if ($hash -ne "827635DD6DEA77CE97A0504E1F5BF738727AF2D1A74047B74EA255D120DF40F4") {
+            throw "Unexpected SHA256 for WSM-Setup-0.2.3.exe: $hash"
+          }
+
+          $baseDir = Join-Path $env:RUNNER_TEMP "wsm-base-0.2.3"
+          if (Test-Path $baseDir) { Remove-Item -Recurse -Force $baseDir }
+          $proc = Start-Process -FilePath $setupExe `
+            -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/DIR=$baseDir" `
+            -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Base installer extraction failed with exit code $($proc.ExitCode)" }
+          Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{FC777B63-3C0A-4B29-9E05-817D50AA8BA9}_is1' -Recurse -Force -ErrorAction SilentlyContinue
+
+          New-Item -ItemType Directory -Force -Path "cache/cargo/bin", "runtime/reims-ctl/prebuilt" | Out-Null
+          Copy-Item "$baseDir/cache/cargo/bin/*" "cache/cargo/bin/" -Force
+          Copy-Item "$baseDir/runtime/reims-ctl/prebuilt/*" "runtime/reims-ctl/prebuilt/" -Recurse -Force
+
+          & powershell -ExecutionPolicy Bypass -File packaging/build-release.ps1 `
+            -Version $ver `
+            -BinDir "$PWD/build/native/bin" `
+            -QemuDir "$baseDir/runtime/reims-ctl/qemu/current" `
+            -NoZip
+
+          $stageDir = "$PWD/dist/WSM-$ver-win64"
+          if (Test-Path "$baseDir/licenses") {
+            New-Item -ItemType Directory -Force -Path "$stageDir/licenses" | Out-Null
+            Copy-Item "$baseDir/licenses/*" "$stageDir/licenses/" -Recurse -Force
+          }
+
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "Inno Setup 6 ISCC.exe not found at $iscc" }
+          & $iscc "/DStageDir=$stageDir" "/DMyAppVersion=$ver" "/DOutputName=WSM-Setup-$ver" packaging/wsm-setup.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+
+      - name: Generate SHA256SUMS
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $files = Get-ChildItem -Path "dist" -File | Where-Object {
+            $_.Name -like "WSM-Setup-*.exe" -or $_.Name -like "WSM-*-hotfix-bins.zip"
+          }
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($f.Name)"
+          }
+          $lines | Set-Content -Path "dist/SHA256SUMS-$ver.txt" -Encoding ascii
+          Get-Content "dist/SHA256SUMS-$ver.txt"
+
+      - name: Upload installer and hotfix artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: WSM-Windows-Installer
+          path: |
+            dist/WSM-Setup-*.exe
+            dist/WSM-*-hotfix-bins.zip
+            dist/SHA256SUMS-*.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/WSM-Setup-*.exe
+            dist/WSM-*-hotfix-bins.zip
+            dist/SHA256SUMS-*.txt

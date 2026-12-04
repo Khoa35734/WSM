@@ -41,14 +41,27 @@ target_link_libraries(wsmd PRIVATE
     ws2_32
 )
 
+set(WSM_WEBVIEW2_DIR "F:/WSM/third_party/webview2" CACHE PATH "Path to Microsoft.Web.WebView2 SDK root")
+if(NOT EXISTS "${WSM_WEBVIEW2_DIR}/build/native/include/WebView2.h")
+    include(FetchContent)
+    FetchContent_Declare(
+        wsm_webview2_sdk
+        URL "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.2903.40"
+        DOWNLOAD_NAME "Microsoft.Web.WebView2.1.0.2903.40.zip"
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(wsm_webview2_sdk)
+    set(WSM_WEBVIEW2_DIR "${wsm_webview2_sdk_SOURCE_DIR}")
+endif()
+
 add_executable(WsmManager WIN32 src/wsm_manager_launcher.cpp src/runtime_password.cpp)
 target_include_directories(WsmManager PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(WsmManager PRIVATE
-    "F:/WSM/third_party/webview2/build/native/include"
+    "${WSM_WEBVIEW2_DIR}/build/native/include"
 )
 target_link_libraries(WsmManager PRIVATE
     wsm-core
-    "F:/WSM/third_party/webview2/build/native/x64/WebView2LoaderStatic.lib"
+    "${WSM_WEBVIEW2_DIR}/build/native/x64/WebView2LoaderStatic.lib"
     dwmapi
     ole32
     ws2_32
