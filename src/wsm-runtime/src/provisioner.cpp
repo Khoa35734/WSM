@@ -12,14 +12,17 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
 #include <random>
 #include <sstream>
+#include <utility>
 
 namespace fs = std::filesystem;
 
@@ -203,6 +206,13 @@ bool Provisioner::vm_running() const {
     return wsm::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").execute("{\"execute\":\"query-status\"}", resp, 1500);
 }
 
+GuestQmpState Provisioner::vm_qmp_state(std::string* raw_out) const {
+    std::string resp;
+    const bool ok = wsm::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").execute("{\"execute\":\"query-status\"}", resp, 1500);
+    if (raw_out) *raw_out = resp;
+    return classify_qmp_status(ok, resp);
+}
+
 uint64_t Provisioner::disk_bytes() const {
     std::error_code ec; auto s = fs::file_size(vm_dir_ + "\\disk.qcow2", ec); return ec ? 0 : s;
 }
@@ -213,19 +223,39 @@ bool Provisioner::screen_dump(std::vector<uint8_t>& rgb, int& w, int& h) const {
     if (!wsm::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").capture_screendump_ppm(ppm, err)) return false;
     std::ifstream f(ppm, std::ios::binary);
     std::string magic; int maxv = 0;
-    f >> magic >> w >> h >> maxv; f.get();
+    f >> magic >> w >> h >> maxv;
+    int sep = f.get();
+    if (sep == '\r' && f.peek() == '\n') f.get();
     if (magic != "P6" || w <= 0 || h <= 0) return false;
     rgb.resize(static_cast<size_t>(w) * h * 3);
     f.read(reinterpret_cast<char*>(rgb.data()), rgb.size());
     return static_cast<size_t>(f.gcount()) == rgb.size();
 }
 
+static double frame_fraction_nonblack(const std::vector<uint8_t>& px, int w, int h) {
+    if (w <= 0 || h <= 0) return -1;
+    size_t lit = 0, total = static_cast<size_t>(w) * h;
+    if (px.size() < total * 3) return -1;
+    for (size_t i = 0; i < total; i += 7) if (px[i * 3] + px[i * 3 + 1] + px[i * 3 + 2] > 60) ++lit;
+    return static_cast<double>(lit) / (total / 7.0);
+}
+
+static bool frame_has_terminal(const std::vector<uint8_t>& px, int w, int h) {
+    if (w <= 0 || h <= 0) return false;
+    if (px.size() < static_cast<size_t>(w) * h * 3) return false;
+    size_t hit = 0, n = 0;
+    for (int y = 0; y < h; y += 6)
+        for (int x = 0; x < w; x += 6, ++n) {
+            const uint8_t* p = &px[(static_cast<size_t>(y) * w + x) * 3];
+            if (std::abs(p[0] - 38) <= 9 && std::abs(p[1] - 44) <= 9 && std::abs(p[2] - 56) <= 9 && p[2] >= p[0] + 10) ++hit;
+        }
+    return n && hit * 20 > n;   // > 5 % of the screen
+}
+
 double Provisioner::screen_fraction_nonblack() const {
     std::vector<uint8_t> px; int w = 0, h = 0;
     if (!screen_dump(px, w, h)) return -1;
-    size_t lit = 0, total = static_cast<size_t>(w) * h;
-    for (size_t i = 0; i < total; i += 7) if (px[i * 3] + px[i * 3 + 1] + px[i * 3 + 2] > 60) ++lit;
-    return static_cast<double>(lit) / (total / 7.0);
+    return frame_fraction_nonblack(px, w, h);
 }
 
 static Verdict read_verdict(const std::vector<uint8_t>& px, int w, int h) {
@@ -293,13 +323,7 @@ bool Provisioner::wait_for_marker(const std::string&, int, const std::function<v
 bool Provisioner::terminal_visible() const {
     std::vector<uint8_t> px; int w = 0, h = 0;
     if (!screen_dump(px, w, h)) return false;
-    size_t hit = 0, n = 0;
-    for (int y = 0; y < h; y += 6)
-        for (int x = 0; x < w; x += 6, ++n) {
-            const uint8_t* p = &px[(static_cast<size_t>(y) * w + x) * 3];
-            if (std::abs(p[0] - 38) <= 9 && std::abs(p[1] - 44) <= 9 && std::abs(p[2] - 56) <= 9 && p[2] >= p[0] + 10) ++hit;
-        }
-    return n && hit * 20 > n;   // > 5 % of the screen
+    return frame_has_terminal(px, w, h);
 }
 
 // Recovery (the installer's, or the installed disk's): Utilities > Terminal by its shortcut
@@ -472,10 +496,18 @@ bool Provisioner::step_wait_first_boot() {
     // On a resumed install the disk may already hold most or all of macOS (> 20 GiB). Anchor
     // growth to at most the ~20 GiB post-copy baseline so progress does not stay pinned at 58%.
     constexpr uint64_t kPostCopyBaseline = 20ull * 1024 * 1024 * 1024;
-    const uint64_t start = std::min(disk_bytes(), kPostCopyBaseline);
+    const uint64_t start_raw = disk_bytes();
+    const uint64_t start = std::min(start_raw, kPostCopyBaseline);
     const auto began = std::chrono::steady_clock::now();
     int last_detail_minute = -1;
+    int last_heartbeat_minute = -2;
     int last_wake = -60;
+    std::deque<std::pair<int, uint64_t>> disk_history;
+    if (start_raw > 0) disk_history.emplace_back(0, start_raw);
+    SetupCard previous_card{};
+    int card_since = -1;
+    int black_since = -1;
+    int black_recoveries = 0;
     for (int t = 0; t < 4 * 3600;) {
         const int interval = t < 180 ? 5 : 20;
         Sleep(interval * 1000);
@@ -486,10 +518,24 @@ bool Provisioner::step_wait_first_boot() {
             snap_.detail = "macOS is installing and may restart several times. Waiting for initial setup; " +
                            std::to_string(t / 60) + " min elapsed.";
         }
-        if (!vm_running()) {  // the guest powered off rather than restarting: start it again
+        std::string qmp_raw;
+        const auto qstate = vm_qmp_state(&qmp_raw);
+        if (qstate == GuestQmpState::Unreachable) {  // the guest powered off rather than restarting: start it again
             log("runtime stopped during install; starting it again");
             reims("start wsm-default");
+            black_since = -1;
             continue;
+        }
+        if (qstate == GuestQmpState::PausedOrFaulted) {
+            Sleep(2000);
+            if (vm_qmp_state(&qmp_raw) == GuestQmpState::PausedOrFaulted) {
+                log("runtime paused or faulted during guest reboot (" + qmp_raw + "); cold-restarting runtime");
+                restart_vm();
+                previous_card = {};
+                card_since = -1;
+                black_since = -1;
+                continue;
+            }
         }
         // Recognize a stable first-boot Setup Assistant screen before the Recovery error-color
         // heuristic. Country/Welcome screens can contain enough red pixels to look like the
@@ -526,18 +572,79 @@ bool Provisioner::step_wait_first_boot() {
             fail("The macOS installer reported an error before first boot. Save a diagnostic report.");
             return false;
         }
-        uint64_t now = disk_bytes();
+        const uint64_t now = disk_bytes();
         const uint64_t grown_bytes = now > start ? now - start : 0;
+        if (now == 0) {
+            disk_history.clear();
+        } else {
+            disk_history.emplace_back(t, now);
+            while (disk_history.size() >= 2 && (t - disk_history[1].first) >= 240) {
+                disk_history.pop_front();
+            }
+        }
+        const int recent_window_s = disk_history.size() >= 2 ? (t - disk_history.front().first) : 0;
+        const uint64_t recent_growth_bytes = (disk_history.size() >= 2 && now >= disk_history.front().second)
+            ? (now - disk_history.front().second) : 0;
+        const bool terminal_up = captured && frame_has_terminal(frame, frame_w, frame_h);
+        const SetupCard card = captured ? detect_setup_card(frame.data(), frame_w, frame_h) : SetupCard{};
+        if (card.width > 0 && same_setup_card(card, previous_card)) {
+            if (card_since < 0) card_since = t;
+        } else {
+            card_since = card.width > 0 ? t : -1;
+        }
+        const int stable_seconds = card_since < 0 ? 0 : t - card_since;
+        if (captured && setup_card_means_finished(card, previous_card, frame_w, frame_h, terminal_up,
+                                                  now, grown_bytes, recent_growth_bytes, recent_window_s,
+                                                  stable_seconds)) {
+            Sleep(2000);
+            std::vector<uint8_t> confirmation; int cw = 0, ch = 0;
+            if (screen_dump(confirmation, cw, ch) &&
+                same_setup_card(card, detect_setup_card(confirmation.data(), cw, ch)) &&
+                !frame_has_terminal(confirmation, cw, ch)) {
+                log("macOS initial setup card detected; starting WSM account setup");
+                std::error_code ec;
+                fs::remove(vm_dir_ + "\\wsm-installing", ec);
+                return true;
+            }
+        }
+        previous_card = card;
+
+        const double lit = captured ? frame_fraction_nonblack(frame, frame_w, frame_h) : -1.0;
+        if (captured && lit >= 0.0 && lit <= 0.005) {
+            if (black_since < 0) black_since = t;
+        } else {
+            black_since = -1;
+        }
+        const int black_seconds = black_since < 0 ? 0 : t - black_since;
+        if (black_screen_recovery_due(now, grown_bytes, recent_growth_bytes, recent_window_s,
+                                      black_seconds, black_recoveries)) {
+            ++black_recoveries;
+            black_since = -1;
+            previous_card = {};
+            card_since = -1;
+            log("post-install display stayed black on a quiet disk; cold-restarting runtime to clear vGPU stall (attempt " +
+                std::to_string(black_recoveries) + ")");
+            restart_vm();
+            continue;
+        }
+
         double grown = static_cast<double>(grown_bytes) / (14.0 * 1024 * 1024 * 1024);
         {
             std::lock_guard<std::mutex> l(mu_);
             snap_.percent = std::max(snap_.percent, std::min(92.0, 58 + grown * 34));
         }
+        if (t / 60 >= last_heartbeat_minute + 2) {
+            last_heartbeat_minute = t / 60;
+            log("install heartbeat: " + std::to_string(t / 60) + "m, disk=" + std::to_string(now >> 20) +
+                " MiB (+" + std::to_string(recent_growth_bytes >> 10) + " KiB/" + std::to_string(recent_window_s) +
+                "s), lit=" + std::to_string(lit < 0 ? -1 : static_cast<int>(lit * 100)) +
+                "%, card=" + std::to_string(card.width) + "x" + std::to_string(card.height));
+        }
         // A quiet qcow2 may still be actively written within already allocated blocks. Recovery
         // Terminal remaining on screen means startosinstall has not reached first boot yet.
         // File size and a lit screen do not prove installation has completed. Wake a sleeping
         // display and wait for a positively recognised initial setup screen instead.
-        if (captured && t - last_wake >= 60 && screen_fraction_nonblack() <= 0.05) {
+        if (captured && t - last_wake >= 60 && lit <= 0.05) {
             last_wake = t;
             // Some Tahoe screens ignore Shift alone while asleep. Move the pointer without
             // clicking anything, then wake the keyboard, as confirmed in issue #42.

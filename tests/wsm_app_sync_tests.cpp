@@ -11,6 +11,7 @@
 #include "wsm/ssh_private_key.hpp"
 #include "wsm/qmp_unix.hpp"
 #include <windows.h>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -59,6 +60,44 @@ int main() {
     CHECK(welcome_restart_due(true, false, 120));
     CHECK(!welcome_restart_due(false, false, 1200));
     CHECK(!welcome_restart_due(true, true, 1200));
+    // QMP status classification, vGPU black-screen recovery, and Setup Assistant card fallback.
+    CHECK(classify_qmp_status(false, "") == GuestQmpState::Unreachable);
+    CHECK(classify_qmp_status(true, "{\"return\":{\"running\":true,\"status\":\"running\"}}") == GuestQmpState::Running);
+    CHECK(classify_qmp_status(true, "{\"return\":{\"running\":false,\"status\":\"paused\"}}") == GuestQmpState::PausedOrFaulted);
+    CHECK(classify_qmp_status(true, "{\"return\":{\"running\": false, \"status\": \"internal-error\"}}") == GuestQmpState::PausedOrFaulted);
+
+    constexpr uint64_t kGiB = 1024ull * 1024 * 1024;
+    CHECK(black_screen_recovery_due(32 * kGiB, 12 * kGiB, 512 * 1024, 240, 180, 0));
+    CHECK(!black_screen_recovery_due(32 * kGiB, 12 * kGiB, 512 * 1024, 240, 179, 0));
+    CHECK(!black_screen_recovery_due(32 * kGiB, 12 * kGiB, 10 * 1024 * 1024, 240, 180, 0));
+    CHECK(!black_screen_recovery_due(32 * kGiB, 12 * kGiB, 512 * 1024, 240, 180, 2));
+
+    auto make_card_frame = [](int width, int height, int card_w, int card_h) {
+        std::vector<uint8_t> px(static_cast<size_t>(width) * height * 3, 20);
+        if (card_w <= 0 || card_h <= 0) return px;
+        const int x0 = (width - card_w) / 2, y0 = (height - card_h) / 2;
+        for (int y = y0; y < y0 + card_h; ++y)
+            for (int x = x0; x < x0 + card_w; ++x) {
+                const size_t off = (static_cast<size_t>(y) * width + x) * 3;
+                px[off] = px[off + 1] = px[off + 2] = 255;
+            }
+        return px;
+    };
+    const auto card_frame = make_card_frame(1920, 1080, 800, 600);
+    const auto detected_card = detect_setup_card(card_frame.data(), 1920, 1080);
+    CHECK(detected_card.width >= 780 && detected_card.width <= 820);
+    CHECK(detected_card.height >= 560 && detected_card.height <= 640);
+    CHECK(std::abs(detected_card.x - 560) <= 6);
+    CHECK(std::abs(detected_card.y - 240) <= 6);
+    CHECK(same_setup_card(detected_card, detected_card));
+    CHECK(!same_setup_card(detected_card, SetupCard{}));
+    CHECK(setup_card_means_finished(detected_card, detected_card, 1920, 1080, false, 32 * kGiB, 12 * kGiB, 512 * 1024, 180, 60));
+    CHECK(!setup_card_means_finished(detected_card, detected_card, 1920, 1080, true, 32 * kGiB, 12 * kGiB, 512 * 1024, 180, 60));
+    CHECK(!setup_card_means_finished(detected_card, detected_card, 1920, 1080, false, 32 * kGiB, 12 * kGiB, 512 * 1024, 180, 59));
+    CHECK(!setup_card_means_finished(detected_card, detected_card, 1920, 1080, false, 32 * kGiB, 12 * kGiB, 10 * 1024 * 1024, 180, 60));
+    const auto wide_frame = make_card_frame(1920, 1080, 1700, 900);
+    const auto wide_card = detect_setup_card(wide_frame.data(), 1920, 1080);
+    CHECK(!setup_card_means_finished(wide_card, wide_card, 1920, 1080, false, 32 * kGiB, 12 * kGiB, 0, 300, 300));
     CHECK(setup_memory_mib(8077) == 4096);
     CHECK(qemu_extra_arg("dir=C:/Users/Alice Smith/payload") == "'dir=C:/Users/Alice Smith/payload'");
     CHECK(qemu_extra_arg("O'Neil") == "'O'\\''Neil'");
@@ -104,7 +143,9 @@ int main() {
     for (const auto& s : screens) {
         std::ifstream f(fs::path(WSM_TEST_FIXTURE_DIR) / s.file, std::ios::binary);
         std::string magic; int width=0, height=0, max=0;
-        f >> magic >> width >> height >> max; f.get();
+        f >> magic >> width >> height >> max;
+        int sep = f.get();
+        if (sep == '\r' && f.peek() == '\n') f.get();
         CHECK(f && magic == "P6" && width == 160 && height == 90 && max == 255);
         std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 3);
         f.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
@@ -126,7 +167,9 @@ int main() {
     {
         auto load_screen = [](const char* name) {
             std::ifstream f(fs::path(WSM_TEST_FIXTURE_DIR) / name, std::ios::binary);
-            std::string magic; int w = 0, h = 0, max = 0; f >> magic >> w >> h >> max; f.get();
+            std::string magic; int w = 0, h = 0, max = 0; f >> magic >> w >> h >> max;
+            int sep = f.get();
+            if (sep == '\r' && f.peek() == '\n') f.get();
             std::vector<uint8_t> p(static_cast<size_t>(w) * h * 3);
             f.read(reinterpret_cast<char*>(p.data()), static_cast<std::streamsize>(p.size()));
             return p;
@@ -246,7 +289,9 @@ int main() {
         for (const auto& s : screens) {
             std::ifstream f(fs::path(full_dir) / s.file, std::ios::binary);
             std::string magic; int w = 0, h = 0, max = 0;
-            f >> magic >> w >> h >> max; f.get();
+            f >> magic >> w >> h >> max;
+            int sep = f.get();
+            if (sep == '\r' && f.peek() == '\n') f.get();
             CHECK(f && magic == "P6" && w == 960 && h == 540 && max == 255);
             std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 3);
             f.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));

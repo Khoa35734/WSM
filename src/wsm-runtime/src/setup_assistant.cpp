@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -124,6 +125,41 @@ WhiteCardRect detect_white_card(const uint8_t* rgb, int width, int height) {
     }
     return {cx0, cy0, cx1, cy1, true};
 }
+}
+
+SetupCard detect_setup_card(const uint8_t* rgb, int width, int height) {
+    const WhiteCardRect rect = detect_white_card(rgb, width, height);
+    if (!rect.valid) return {};
+    return {rect.x0, rect.y0, rect.x1 - rect.x0, rect.y1 - rect.y0};
+}
+
+bool same_setup_card(const SetupCard& a, const SetupCard& b) {
+    if (a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0) return false;
+    const int tolerance = std::max(6, a.width / 40);
+    return std::abs(a.x - b.x) <= tolerance &&
+           std::abs(a.y - b.y) <= tolerance &&
+           std::abs(a.width - b.width) <= tolerance &&
+           std::abs(a.height - b.height) <= tolerance;
+}
+
+bool setup_card_means_finished(const SetupCard& now, const SetupCard& previous,
+                               int screen_width, int screen_height,
+                               bool terminal_on_screen,
+                               uint64_t total_disk_bytes, uint64_t grown_bytes,
+                               uint64_t recent_growth_bytes, int recent_window_s,
+                               int stable_seconds) {
+    if (terminal_on_screen || screen_width <= 0 || screen_height <= 0 || now.width <= 0 || now.height <= 0) {
+        return false;
+    }
+    if (!same_setup_card(now, previous)) return false;
+    // Reject full-screen or near-full-screen white windows; Setup Assistant renders a centered card.
+    if (now.width < screen_width / 5 || now.width > screen_width * 3 / 5) return false;
+    if (now.height < screen_height / 5 || now.height > screen_height * 3 / 5) return false;
+    constexpr uint64_t kGiB = 1024ull * 1024 * 1024;
+    if (grown_bytes < 8 * kGiB && total_disk_bytes < 28 * kGiB) return false;
+    // Use rate-based quietness so periodic 64 KiB APFS/qcow2 flushes do not reset the timer.
+    constexpr uint64_t kQuietBytes = 4ull * 1024 * 1024;
+    return recent_window_s >= 180 && recent_growth_bytes <= kQuietBytes && stable_seconds >= 60;
 }
 
 SetupAssistantAction recognize_setup_assistant(const uint8_t* rgb, int width, int height) {
