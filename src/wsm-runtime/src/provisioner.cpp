@@ -565,6 +565,63 @@ bool Provisioner::step_wait_first_boot() {
 
 namespace {
 
+int run_capture(const std::string& cmdline, DWORD timeout_ms, std::string& out) {
+    out.clear();
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    STARTUPINFOA si{}; si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    si.hStdInput = nul;
+    PROCESS_INFORMATION pi{};
+    std::string cl = cmdline;
+    BOOL started = CreateProcessA(nullptr, cl.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    CloseHandle(wr);
+    if (!started) {
+        CloseHandle(rd);
+        return -1;
+    }
+    std::string acc;
+    char buf[1024];
+    DWORD n = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        DWORD avail = 0;
+        if (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            if (ReadFile(rd, buf, sizeof(buf), &n, nullptr) && n > 0) {
+                acc.append(buf, n);
+                if (acc.size() > 8192) acc.erase(0, acc.size() - 8192);
+                continue;
+            }
+        }
+        if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) break;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            TerminateProcess(pi.hProcess, 255);
+            break;
+        }
+    }
+    for (;;) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) break;
+        if (!ReadFile(rd, buf, sizeof(buf), &n, nullptr) || n == 0) break;
+        acc.append(buf, n);
+        if (acc.size() > 8192) acc.erase(0, acc.size() - 8192);
+    }
+    CloseHandle(rd);
+    DWORD code = 255;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    out = acc;
+    return static_cast<int>(code);
+}
+
 int run_quiet(const std::string& cmdline, DWORD timeout_ms) {
     STARTUPINFOA si{}; si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
@@ -762,6 +819,37 @@ bool Provisioner::ssh_ok(uint32_t timeout_ms, bool require_desktop) const {
     return run_quiet(cmd, timeout_ms) == 0;
 }
 
+SignInBlocker Provisioner::probe_sign_in(std::string& detail) const {
+    detail.clear();
+    const std::string key = ssh_private_key_path(root_);
+    if (key.empty()) return SignInBlocker::MissingKey;
+    const std::string ssh_exe = "C:\\Windows\\System32\\OpenSSH\\ssh.exe";
+    std::error_code ec;
+    if (!fs::exists(ssh_exe, ec)) return SignInBlocker::MissingSshClient;
+    const std::string base = "\"" + ssh_exe + "\" -i \"" + key + "\"" +
+                             " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL"
+                             " -o ConnectTimeout=8 -p " + std::to_string(ssh_port_) + " wsm@127.0.0.1 ";
+    std::string out;
+    int rc = run_capture(base + "\"true\"", 10000, out);
+    if (rc != 0) {
+        detail = out;
+        return classify_ssh_failure(rc, out);
+    }
+    rc = run_capture(base + "\"sudo -n true\"", 10000, out);
+    if (rc != 0) {
+        detail = out;
+        return SignInBlocker::SudoRejected;
+    }
+    rc = run_capture(base + "\"[ \\\"$(stat -f %Su /dev/console)\\\" = wsm ] && pgrep -x Finder >/dev/null && "
+                            "! pgrep -x 'Setup Assistant' >/dev/null && ! pgrep -x SetupAssistantSpringboard >/dev/null\"",
+                     10000, out);
+    if (rc == 0) return SignInBlocker::Ready;
+    run_capture(base + "\"printf 'console=%s;procs=' \\\"$(stat -f %Su /dev/console 2>/dev/null)\\\"; "
+                       "(pgrep -xl 'Finder|Setup Assistant|SetupAssistantSpringboard' 2>/dev/null | tr '\\n' ',')\"",
+                10000, detail);
+    return SignInBlocker::DesktopNotReady;
+}
+
 // Only act on an exactly recognised setup screen, never an arbitrary blue button.
 bool Provisioner::click_blue_button() {
     std::vector<uint8_t> px; int w = 0, h = 0;
@@ -850,12 +938,24 @@ bool Provisioner::step_first_boot_setup() {
 
 bool Provisioner::wait_for_first_sign_in() {
     set(ProvState::FirstBoot, 96, "Starting macOS", "Finishing first sign-in");
+    if (ssh_private_key_path(root_).empty()) {
+        fail(sign_in_blocker_message(SignInBlocker::MissingKey));
+        return false;
+    }
+    std::error_code ssh_ec;
+    if (!fs::exists("C:\\Windows\\System32\\OpenSSH\\ssh.exe", ssh_ec)) {
+        fail(sign_in_blocker_message(SignInBlocker::MissingSshClient));
+        return false;
+    }
     // Signed in when WSM's key works (and sudo needs no password). Apple's first-run screen may
     // still want one "Get Started" click; press it when it shows.
     const auto start = std::chrono::steady_clock::now();
     int last_click = 0;
     int last_diag_frame = -30;
+    int last_probe_log = -120;
+    int last_account_check = -15;
     int welcome_since = -1;
+    int account_ready_since = -1;
     const bool new_install = !fs::exists(root_ + "\\runtime\\config\\runtime-ready.json");
     const auto restart_marker = vm_dir_ + "\\wsm-welcome-restart";
     bool restart_attempted = fs::exists(restart_marker);
@@ -867,46 +967,100 @@ bool Provisioner::wait_for_first_sign_in() {
         fs::copy_file(root_ + "\\cache\\tmp\\prov_screen.ppm", root_ + "\\logs\\last-signin-screen.ppm",
                       fs::copy_options::overwrite_existing, ec);
     };
+    auto check_vm_paused_or_stopped = [&]() {
+        std::string resp;
+        const bool ok = wsm::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").execute("{\"execute\":\"query-status\"}", resp, 1500);
+        const bool paused = ok && (resp.find("\"running\":false") != std::string::npos ||
+                                   resp.find("\"running\": false") != std::string::npos);
+        if (ok && !paused) return;
+        Sleep(2000);
+        resp.clear();
+        const bool ok2 = wsm::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").execute("{\"execute\":\"query-status\"}", resp, 1500);
+        const bool paused2 = ok2 && (resp.find("\"running\":false") != std::string::npos ||
+                                     resp.find("\"running\": false") != std::string::npos);
+        if (!ok2 || paused2) {
+            log("runtime stopped or paused during first sign-in; cold-restarting");
+            restart_vm();
+            welcome_since = -1;
+            account_ready_since = -1;
+        }
+    };
     for (;;) {
-        const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
+        const int elapsed = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count());
         if (elapsed >= 20 * 60) break;
+        check_vm_paused_or_stopped();
         if (ssh_ok(8000)) { log("first-boot setup: runtime reachable after " + std::to_string(elapsed) + " s"); return true; }
         {
             std::lock_guard<std::mutex> l(mu_);
             snap_.detail = "Waiting for the macOS desktop; " + std::to_string(elapsed / 60) + " min elapsed.";
         }
-        if (static_cast<int>(elapsed) - last_diag_frame >= 30) {
+        if (elapsed - last_diag_frame >= 30) {
             save_signin_screen();
-            last_diag_frame = static_cast<int>(elapsed);
+            last_diag_frame = elapsed;
+        }
+        bool account_ready = false;
+        if (elapsed - last_account_check >= 15) {
+            last_account_check = elapsed;
+            account_ready = ssh_ok(8000, false);
+            if (account_ready) {
+                if (account_ready_since < 0) account_ready_since = elapsed;
+            } else {
+                account_ready_since = -1;
+            }
+        }
+        if (elapsed - last_probe_log >= 120) {
+            last_probe_log = elapsed;
+            std::string probe_detail;
+            const auto blocker = probe_sign_in(probe_detail);
+            if (blocker == SignInBlocker::Ready) return true;
+            log(std::string("first sign-in probe: ") + sign_in_blocker_name(blocker) +
+                (probe_detail.empty() ? "" : " (" + probe_detail + ")"));
         }
         if (new_install && !restart_attempted) {
             std::vector<uint8_t> pixels; int w = 0, h = 0;
             const bool pending = screen_dump(pixels, w, h) &&
                 recognize_setup_assistant(pixels.data(), w, h).step == SetupAssistantStep::WelcomePending;
             if (!pending) welcome_since = -1;
-            else if (welcome_since < 0) welcome_since = static_cast<int>(elapsed);
-            if (pending && welcome_restart_due(new_install, restart_attempted, static_cast<int>(elapsed) - welcome_since) && ssh_ok(10000, false)) {
-                // This is the final welcome animation, not installation or an account/security
-                // prompt. A graceful restart completed it on the affected runtime. Limit this
-                // recovery to a new installation and persist the attempt to prevent reboot loops.
+            else if (welcome_since < 0) welcome_since = elapsed;
+            const bool welcome_due = pending && welcome_restart_due(new_install, restart_attempted, elapsed - welcome_since);
+            const bool desktop_due = account_ready_since >= 0 &&
+                signin_desktop_restart_due(new_install, restart_attempted, elapsed - account_ready_since);
+            if ((welcome_due || desktop_due) && (account_ready || ssh_ok(10000, false))) {
+                // Cold-restart from the host instead of a guest warm reboot so WHPX does not
+                // trip on processor reset while Setup Assistant or the Welcome animation hangs.
                 std::ofstream marker(restart_marker, std::ios::binary);
-                marker << "one graceful final-welcome restart\n"; marker.close();
+                marker << "one cold first-signin restart\n"; marker.close();
                 if (!marker) { fail("WSM couldn't save its setup recovery state. Save a diagnostic report."); return false; }
                 restart_attempted = true;
-                log("final Welcome animation stalled for 120 s; requesting one graceful macOS restart");
-                const bool accepted = request_guest_restart();
-                log(accepted ? "graceful Welcome restart accepted" : "Welcome restart request ended; waiting to verify the desktop");
-                Sleep(10000);
+                log(welcome_due
+                    ? "final Welcome animation stalled for 120 s; cold-restarting runtime"
+                    : "macOS SSH ready for 150 s while Setup Assistant stayed up; marking SetupDone and cold-restarting runtime");
+                const std::string key = ssh_private_key_path(root_);
+                if (!key.empty()) {
+                    const std::string cleanup_cmd = "\"C:\\Windows\\System32\\OpenSSH\\ssh.exe\" -i \"" + key + "\"" +
+                        " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
+                        " -o ConnectTimeout=8 -p " + std::to_string(ssh_port_) +
+                        " wsm@127.0.0.1 \"sudo -n touch /private/var/db/.AppleSetupDone /private/var/db/.AppleDiagnosticsSetupDone && "
+                        "sudo -n rm -f /private/var/db/.AppleSetupTermsOfService /private/var/db/.AppleSetupResume && sync; sync\"";
+                    run_quiet(cleanup_cmd, 15000);
+                }
+                if (!restart_vm()) log("cold restart during first sign-in returned an error; continuing to wait");
+                welcome_since = -1;
+                account_ready_since = -1;
+                Sleep(5000);
                 continue;
             }
         }
         if (elapsed >= 60 && elapsed - last_click >= 15) {
-            click_blue_button(); last_click = static_cast<int>(elapsed);
+            click_blue_button(); last_click = elapsed;
         }
         Sleep(5000);
     }
     save_signin_screen();
-    fail("macOS started, but WSM couldn't sign in to it.");
+    std::string final_detail;
+    const auto blocker = probe_sign_in(final_detail);
+    if (blocker == SignInBlocker::Ready) return true;
+    fail(sign_in_blocker_message(blocker, final_detail));
     return false;
 }
 

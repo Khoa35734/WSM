@@ -6,6 +6,7 @@
 #include "wsm/qemu_extra_args.hpp"
 #include "wsm/recovery_script.hpp"
 #include "wsm/setup_resume.hpp"
+#include "wsm/sign_in_probe.hpp"
 #include "wsm/diagnostic_output.hpp"
 #include "wsm/reims_registry.hpp"
 #include "wsm/ssh_private_key.hpp"
@@ -59,6 +60,16 @@ int main() {
     CHECK(welcome_restart_due(true, false, 120));
     CHECK(!welcome_restart_due(false, false, 1200));
     CHECK(!welcome_restart_due(true, true, 1200));
+    CHECK(signin_desktop_restart_due(true, false, 150));
+    CHECK(!signin_desktop_restart_due(true, false, 149));
+    CHECK(!signin_desktop_restart_due(false, false, 500));
+    CHECK(!signin_desktop_restart_due(true, true, 500));
+    CHECK(classify_ssh_failure(255, "ssh: connect to host 127.0.0.1 port 2222: Connection refused") == SignInBlocker::PortUnreachable);
+    CHECK(classify_ssh_failure(255, "kex_exchange_identification: Connection closed by remote host") == SignInBlocker::PortUnreachable);
+    CHECK(classify_ssh_failure(255, "wsm@127.0.0.1: Permission denied (publickey,password).") == SignInBlocker::AuthRejected);
+    CHECK(sign_in_blocker_message(SignInBlocker::MissingKey).find("SSH key") != std::string::npos);
+    CHECK(sign_in_blocker_message(SignInBlocker::SudoRejected, "sudo: a password is required").find("sudo") != std::string::npos);
+    CHECK(sign_in_blocker_message(SignInBlocker::DesktopNotReady, "console=root").find("Setup Assistant") != std::string::npos);
     CHECK(setup_memory_mib(8077) == 4096);
     CHECK(qemu_extra_arg("dir=C:/Users/Alice Smith/payload") == "'dir=C:/Users/Alice Smith/payload'");
     CHECK(qemu_extra_arg("O'Neil") == "'O'\\''Neil'");
@@ -104,7 +115,9 @@ int main() {
     for (const auto& s : screens) {
         std::ifstream f(fs::path(WSM_TEST_FIXTURE_DIR) / s.file, std::ios::binary);
         std::string magic; int width=0, height=0, max=0;
-        f >> magic >> width >> height >> max; f.get();
+        f >> magic >> width >> height >> max;
+        int sep = f.get();
+        if (sep == '\r' && f.peek() == '\n') f.get();
         CHECK(f && magic == "P6" && width == 160 && height == 90 && max == 255);
         std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 3);
         f.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
@@ -126,7 +139,9 @@ int main() {
     {
         auto load_screen = [](const char* name) {
             std::ifstream f(fs::path(WSM_TEST_FIXTURE_DIR) / name, std::ios::binary);
-            std::string magic; int w = 0, h = 0, max = 0; f >> magic >> w >> h >> max; f.get();
+            std::string magic; int w = 0, h = 0, max = 0; f >> magic >> w >> h >> max;
+            int sep = f.get();
+            if (sep == '\r' && f.peek() == '\n') f.get();
             std::vector<uint8_t> p(static_cast<size_t>(w) * h * 3);
             f.read(reinterpret_cast<char*>(p.data()), static_cast<std::streamsize>(p.size()));
             return p;
@@ -246,7 +261,9 @@ int main() {
         for (const auto& s : screens) {
             std::ifstream f(fs::path(full_dir) / s.file, std::ios::binary);
             std::string magic; int w = 0, h = 0, max = 0;
-            f >> magic >> w >> h >> max; f.get();
+            f >> magic >> w >> h >> max;
+            int sep = f.get();
+            if (sep == '\r' && f.peek() == '\n') f.get();
             CHECK(f && magic == "P6" && w == 960 && h == 540 && max == 255);
             std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 3);
             f.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
