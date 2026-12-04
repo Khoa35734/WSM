@@ -9,6 +9,7 @@
 #include "wsm/sign_in_probe.hpp"
 #include "wsm/diagnostic_output.hpp"
 #include "wsm/reims_registry.hpp"
+#include "wsm/runtime_storage.hpp"
 #include "wsm/ssh_private_key.hpp"
 #include "wsm/qmp_unix.hpp"
 #include <windows.h>
@@ -349,6 +350,41 @@ int main() {
     CHECK(should_isolate_reims_registry(root));
     fs::remove(vm_dir / "vm.toml"); fs::remove(vm_dir); fs::remove(vm_dir.parent_path());
     fs::remove(vm_dir.parent_path().parent_path()); fs::remove(isolated_registry);
+    // Dangling storage junction repair (must remove broken junctions without touching healthy ones).
+    {
+        const auto jroot = root / "junction-repair";
+        const auto jtarget = jroot / "ext-target";
+        const auto jcache = jroot / "app" / "cache";
+        const auto jlink = jcache / "tmp";
+        fs::create_directories(jtarget / "tmp");
+        fs::create_directories(jcache);
+        fs::create_directories(jroot / "app" / "runtime" / "config" / "reims-ctl");
+        {
+            std::ofstream(jroot / "app" / "runtime" / "config" / "storage-path.txt") << jtarget.string() << "\n";
+            std::ofstream(jroot / "app" / "runtime" / "config" / "reims-ctl" / "vms.toml") << "[[vm]]\nname = \"wsm-default\"\n";
+        }
+        const std::string mklink_cmd = "cmd.exe /c mklink /J \"" + jlink.string() + "\" \"" + (jtarget / "tmp").string() + "\"";
+        STARTUPINFOA si{}; si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        std::string mutable_cmd = mklink_cmd;
+        CHECK(CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi));
+        WaitForSingleObject(pi.hProcess, 10000);
+        DWORD rc = 1; GetExitCodeProcess(pi.hProcess, &rc);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        CHECK(rc == 0);
+        std::string report;
+        CHECK(!repair_broken_runtime_storage(jroot / "app", &report));
+        CHECK(GetFileAttributesW(jlink.c_str()) != INVALID_FILE_ATTRIBUTES);
+        fs::remove_all(jtarget);
+        CHECK(repair_broken_runtime_storage(jroot / "app", &report));
+        CHECK(!report.empty());
+        CHECK(GetFileAttributesW(jlink.c_str()) == INVALID_FILE_ATTRIBUTES);
+        CHECK(!fs::exists(jroot / "app" / "runtime" / "config" / "storage-path.txt"));
+        CHECK(!fs::exists(jroot / "app" / "runtime" / "config" / "reims-ctl" / "vms.toml"));
+        CHECK(fs::create_directories(jlink));
+        fs::remove_all(jroot);
+    }
     const auto redirected = root / "redirected-desktop";
     fs::create_directories(redirected);
     std::string report_path;
