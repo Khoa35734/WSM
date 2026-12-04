@@ -31,6 +31,7 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <exception>
 #include <random>
 #include <filesystem>
 #include <fstream>
@@ -572,6 +573,7 @@ int main() {
     }
 
     const std::string wsm_root = wsm::core::resolve_wsm_root();
+    try {
     // Keep existing installations on their legacy registry; isolate new installations so
     // another copy's wsm-default cannot block creation or be accidentally controlled.
     if (!GetEnvironmentVariableA("REIMS_CTL_CONFIG_DIR", nullptr, 0) &&
@@ -593,6 +595,15 @@ int main() {
         wsmd_log(wsm_root, "wsmd already running; exiting duplicate instance");
         WSACleanup();
         return 0;
+    }
+
+    {
+        std::error_code stale_ec;
+        std::filesystem::remove(wsm_root + "\\runtime\\config\\setup-running", stale_ec);
+        std::string repair_msg;
+        if (wsm::runtime::repair_broken_runtime_storage(wsm_root, &repair_msg)) {
+            wsmd_log(wsm_root, "Repaired broken runtime storage links: " + repair_msg);
+        }
     }
 
     SOCKET listen_sock = INVALID_SOCKET;
@@ -705,7 +716,8 @@ int main() {
             static const char* hex = "0123456789abcdef";
             share_token.clear();
             for (int i = 0; i < 32; ++i) share_token.push_back(hex[rd() % 16]);
-            std::filesystem::create_directories(wsm_root + "\\runtime\\config");
+            std::error_code cfg_ec;
+            std::filesystem::create_directories(wsm_root + "\\runtime\\config", cfg_ec);
             std::ofstream(share_token_file, std::ios::trunc) << share_token << "\n";
         }
     }
@@ -1467,4 +1479,15 @@ int main() {
     compositor.stop();
     WSACleanup();
     return 0;
+    } catch (const std::exception& ex) {
+        wsmd_log(wsm_root, std::string("Fatal exception in wsmd: ") + ex.what());
+        std::cerr << "[wsmd] Fatal exception: " << ex.what() << "\n";
+        WSACleanup();
+        return 1;
+    } catch (...) {
+        wsmd_log(wsm_root, "Fatal unknown exception in wsmd");
+        std::cerr << "[wsmd] Fatal unknown exception\n";
+        WSACleanup();
+        return 1;
+    }
 }

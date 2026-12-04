@@ -95,4 +95,58 @@ bool select_runtime_storage(const fs::path& root, const fs::path& destination, s
         return false;
     }
 }
+
+bool repair_broken_runtime_storage(const std::filesystem::path& root, std::string* report) {
+    bool repaired = false;
+    std::string summary;
+    std::error_code ec;
+    const fs::path links[] = {
+        root / "runtime/reims-ctl/vms",
+        root / "runtime/reims-ctl/installers",
+        root / "cache/tmp",
+    };
+    for (const auto& link : links) {
+        const DWORD attrs = GetFileAttributesW(link.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        // Follow the junction without FILE_FLAG_OPEN_REPARSE_POINT; failure means its target is gone.
+        HANDLE h = CreateFileW(link.c_str(), 0,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+            continue;
+        }
+        if (RemoveDirectoryW(link.c_str())) {
+            repaired = true;
+            if (!summary.empty()) summary += ", ";
+            summary += link.filename().string();
+        }
+    }
+    const fs::path storage_cfg = root / "runtime/config/storage-path.txt";
+    if (fs::exists(storage_cfg, ec)) {
+        std::ifstream in(storage_cfg, std::ios::binary);
+        std::string saved;
+        std::getline(in, saved);
+        while (!saved.empty() && (saved.back() == '\r' || saved.back() == '\n' || saved.back() == ' ')) {
+            saved.pop_back();
+        }
+        in.close();
+        if (repaired || (!saved.empty() && !fs::exists(fs::u8path(saved), ec))) {
+            fs::remove(storage_cfg, ec);
+            repaired = true;
+            if (!summary.empty()) summary += ", ";
+            summary += "storage-path.txt";
+        }
+    }
+    if (repaired && !fs::exists(root / "runtime/reims-ctl/vms/wsm-default/vm.toml", ec)) {
+        const fs::path vms_toml = root / "runtime/config/reims-ctl/vms.toml";
+        if (fs::exists(vms_toml, ec)) {
+            fs::remove(vms_toml, ec);
+            if (!summary.empty()) summary += ", ";
+            summary += "reims-ctl/vms.toml";
+        }
+    }
+    if (report) *report = summary;
+    return repaired;
+}
 }
