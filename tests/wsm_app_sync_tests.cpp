@@ -42,6 +42,7 @@ int main() {
     CHECK(legacy_install_needs_resume(legacy_launch + "22:20:23 [booting] Starting the macOS installer\n22:22:18 [failed] WSM couldn't take control of the macOS installer.\n"));
     CHECK(!legacy_install_needs_resume("[booting] Starting the macOS installer\n"));
     CHECK(!legacy_install_needs_resume(legacy_launch + "[failed] The macOS installer reported an error before first boot.\n"));
+    CHECK(!legacy_install_needs_resume(legacy_launch + "[failed] The macOS installer reported a disk or update error before first boot.\n"));
     CHECK(!legacy_install_needs_resume(legacy_launch + "[first_boot] Setting up macOS\n"));
     CHECK(!legacy_install_needs_resume(legacy_launch + "[downloading] Downloading macOS\n"));
     CHECK(recovery_script_cksum("123456789") == 930766865u);
@@ -67,10 +68,71 @@ int main() {
     CHECK(classify_qmp_status(true, "{\"return\":{\"running\": false, \"status\": \"internal-error\"}}") == GuestQmpState::PausedOrFaulted);
 
     constexpr uint64_t kGiB = 1024ull * 1024 * 1024;
-    CHECK(black_screen_recovery_due(32 * kGiB, 12 * kGiB, 512 * 1024, 240, 180, 0));
-    CHECK(!black_screen_recovery_due(32 * kGiB, 12 * kGiB, 512 * 1024, 240, 179, 0));
-    CHECK(!black_screen_recovery_due(32 * kGiB, 12 * kGiB, 10 * 1024 * 1024, 240, 180, 0));
-    CHECK(!black_screen_recovery_due(32 * kGiB, 12 * kGiB, 512 * 1024, 240, 180, 2));
+    {
+        std::vector<uint8_t> dead_black(640 * 360 * 3, 0);
+        CHECK(frame_is_pure_black(dead_black.data(), 640, 360));
+        // Apple dark installer screen: #000000 background with a tiny 20x20 white logo (~0.17% of pixels)
+        // MUST NOT be classified as a dead pure-black vGPU frame.
+        auto apple_progress = dead_black;
+        for (int y = 170; y < 190; ++y)
+            for (int x = 310; x < 330; ++x) {
+                const size_t off = (static_cast<size_t>(y) * 640 + x) * 3;
+                apple_progress[off] = apple_progress[off + 1] = apple_progress[off + 2] = 255;
+            }
+        CHECK(!frame_is_pure_black(apple_progress.data(), 640, 360));
+
+        uint64_t rd = 0, wr = 0;
+        const std::string qmp_stats =
+            "{\"return\":["
+            "{\"device\":\"disk0\",\"stats\":{\"rd_bytes\":1048576,\"wr_bytes\":8388608},"
+            "\"parent\":{\"stats\":{\"rd_bytes\":1048576,\"wr_bytes\":8388608}}},"
+            "{\"device\":\"installer\",\"stats\":{\"rd_bytes\":4194304,\"wr_bytes\":0}}"
+            "]}";
+        CHECK(sum_qmp_block_io_bytes(qmp_stats, rd, wr));
+        CHECK(rd == 5242880ull && wr == 8388608ull);
+        CHECK(!sum_qmp_block_io_bytes("{\"error\":{\"class\":\"GenericError\"}}", rd, wr));
+
+        DiskActivityWindow idle_io{};
+        idle_io.total_disk_bytes = 50 * kGiB;
+        idle_io.grown_bytes = 30 * kGiB;
+        idle_io.recent_growth_bytes = 0;
+        idle_io.recent_qmp_rd_bytes = 512 * 1024;
+        idle_io.recent_qmp_wr_bytes = 256 * 1024;
+        idle_io.qmp_io_valid = true;
+        idle_io.window_seconds = 300;
+        idle_io.last_write_age_seconds = 240;
+        CHECK(black_screen_recovery_due(idle_io, true, 300, 0));
+        CHECK(!black_screen_recovery_due(idle_io, false, 300, 0));
+        CHECK(!black_screen_recovery_due(idle_io, true, 299, 0));
+        CHECK(!black_screen_recovery_due(idle_io, true, 300, 2));
+
+        // In-place qcow2 writes (size unchanged, QMP wr_bytes active or mtime recent) must block restart!
+        auto inplace_write = idle_io;
+        inplace_write.recent_qmp_wr_bytes = 24ull * 1024 * 1024;
+        CHECK(!black_screen_recovery_due(inplace_write, true, 360, 0));
+        auto apfs_verify_read = idle_io;
+        apfs_verify_read.recent_qmp_rd_bytes = 64ull * 1024 * 1024;
+        CHECK(!black_screen_recovery_due(apfs_verify_read, true, 360, 0));
+        auto recent_mtime = idle_io;
+        recent_mtime.last_write_age_seconds = 2;
+        CHECK(!black_screen_recovery_due(recent_mtime, true, 360, 0));
+
+        // macOS Update Assistant modal error dialog (-69716) detection.
+        std::vector<uint8_t> err_modal(1696 * 960 * 3, 22);
+        for (int y = 230; y < 270; ++y)
+            for (int x = 746; x < 792; ++x) {
+                const size_t off = (static_cast<size_t>(y) * 1696 + x) * 3;
+                err_modal[off] = 233; err_modal[off + 1] = 187; err_modal[off + 2] = 19;
+            }
+        for (int y = 346; y < 373; ++y)
+            for (int x = 734; x < 961; ++x) {
+                const size_t off = (static_cast<size_t>(y) * 1696 + x) * 3;
+                err_modal[off] = 0; err_modal[off + 1] = 125; err_modal[off + 2] = 255;
+            }
+        CHECK(detect_installer_error_dialog(err_modal.data(), 1696, 960));
+        CHECK(!detect_installer_error_dialog(dead_black.data(), 640, 360));
+        CHECK(!detect_installer_error_dialog(apple_progress.data(), 640, 360));
+    }
 
     auto make_card_frame = [](int width, int height, int card_w, int card_h) {
         std::vector<uint8_t> px(static_cast<size_t>(width) * height * 3, 20);

@@ -92,6 +92,8 @@ private:
     bool guest_shell(const std::string& cmd, const std::string& failure_log = {}); // types into Recovery Terminal
     bool wait_for_marker(const std::string& marker_file, int timeout_s, const std::function<void(int)>& tick);
     uint64_t disk_bytes() const;
+    int disk_write_age_seconds() const;
+    bool query_block_io_bytes(uint64_t& rd_bytes, uint64_t& wr_bytes) const;
     void log(const std::string& line) const;
 
     std::string root_, vm_dir_, reims_ctl_, qemu_img_, share_dir_;

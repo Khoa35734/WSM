@@ -217,6 +217,28 @@ uint64_t Provisioner::disk_bytes() const {
     std::error_code ec; auto s = fs::file_size(vm_dir_ + "\\disk.qcow2", ec); return ec ? 0 : s;
 }
 
+int Provisioner::disk_write_age_seconds() const {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExA((vm_dir_ + "\\disk.qcow2").c_str(), GetFileExInfoStandard, &fad)) return -1;
+    FILETIME now_ft{};
+    GetSystemTimeAsFileTime(&now_ft);
+    ULARGE_INTEGER wt{}, nt{};
+    wt.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+    wt.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+    nt.LowPart = now_ft.dwLowDateTime;
+    nt.HighPart = now_ft.dwHighDateTime;
+    if (nt.QuadPart <= wt.QuadPart) return 0;
+    return static_cast<int>((nt.QuadPart - wt.QuadPart) / 10000000ull);
+}
+
+bool Provisioner::query_block_io_bytes(uint64_t& rd_bytes, uint64_t& wr_bytes) const {
+    std::string resp;
+    if (!wsm::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").execute("{\"execute\":\"query-blockstats\"}", resp, 1500)) {
+        return false;
+    }
+    return sum_qmp_block_io_bytes(resp, rd_bytes, wr_bytes);
+}
+
 bool Provisioner::screen_dump(std::vector<uint8_t>& rgb, int& w, int& h) const {
     std::string ppm = root_ + "\\cache\\tmp\\prov_screen.ppm", err;
     fs::create_directories(root_ + "\\cache\\tmp");
@@ -502,8 +524,19 @@ bool Provisioner::step_wait_first_boot() {
     int last_detail_minute = -1;
     int last_heartbeat_minute = -2;
     int last_wake = -60;
-    std::deque<std::pair<int, uint64_t>> disk_history;
-    if (start_raw > 0) disk_history.emplace_back(0, start_raw);
+    struct IoSample {
+        int t = 0;
+        uint64_t disk_size = 0;
+        uint64_t qmp_rd = 0;
+        uint64_t qmp_wr = 0;
+        bool qmp_ok = false;
+    };
+    std::deque<IoSample> io_history;
+    if (start_raw > 0) {
+        uint64_t init_rd = 0, init_wr = 0;
+        const bool init_qmp = query_block_io_bytes(init_rd, init_wr);
+        io_history.push_back({0, start_raw, init_rd, init_wr, init_qmp});
+    }
     SetupCard previous_card{};
     int card_since = -1;
     int black_since = -1;
@@ -523,6 +556,7 @@ bool Provisioner::step_wait_first_boot() {
         if (qstate == GuestQmpState::Unreachable) {  // the guest powered off rather than restarting: start it again
             log("runtime stopped during install; starting it again");
             reims("start wsm-default");
+            io_history.clear();
             black_since = -1;
             continue;
         }
@@ -531,6 +565,7 @@ bool Provisioner::step_wait_first_boot() {
             if (vm_qmp_state(&qmp_raw) == GuestQmpState::PausedOrFaulted) {
                 log("runtime paused or faulted during guest reboot (" + qmp_raw + "); cold-restarting runtime");
                 restart_vm();
+                io_history.clear();
                 previous_card = {};
                 card_since = -1;
                 black_since = -1;
@@ -572,21 +607,52 @@ bool Provisioner::step_wait_first_boot() {
             fail("The macOS installer reported an error before first boot. Save a diagnostic report.");
             return false;
         }
-        const uint64_t now = disk_bytes();
-        const uint64_t grown_bytes = now > start ? now - start : 0;
-        if (now == 0) {
-            disk_history.clear();
-        } else {
-            disk_history.emplace_back(t, now);
-            while (disk_history.size() >= 2 && (t - disk_history[1].first) >= 240) {
-                disk_history.pop_front();
-            }
-        }
-        const int recent_window_s = disk_history.size() >= 2 ? (t - disk_history.front().first) : 0;
-        const uint64_t recent_growth_bytes = (disk_history.size() >= 2 && now >= disk_history.front().second)
-            ? (now - disk_history.front().second) : 0;
         const bool terminal_up = captured && frame_has_terminal(frame, frame_w, frame_h);
         const SetupCard card = captured ? detect_setup_card(frame.data(), frame_w, frame_h) : SetupCard{};
+        if (captured && !terminal_up && card.width == 0 &&
+            detect_installer_error_dialog(frame.data(), frame_w, frame_h)) {
+            Sleep(3000);
+            std::vector<uint8_t> confirmation; int cw = 0, ch = 0;
+            if (screen_dump(confirmation, cw, ch) &&
+                recognize_setup_assistant(confirmation.data(), cw, ch).step == SetupAssistantStep::Unknown &&
+                detect_setup_card(confirmation.data(), cw, ch).width == 0 &&
+                detect_installer_error_dialog(confirmation.data(), cw, ch)) {
+                std::error_code ec;
+                fs::remove(vm_dir_ + "\\wsm-installing", ec);
+                fs::create_directories(root_ + "\\logs", ec);
+                fs::copy_file(root_ + "\\cache\\tmp\\prov_screen.ppm", root_ + "\\logs\\installer-error-screen.ppm",
+                              fs::copy_options::overwrite_existing, ec);
+                fail("The macOS installer reported a disk or update error before first boot. Save a diagnostic report.");
+                return false;
+            }
+        }
+        const uint64_t now = disk_bytes();
+        const uint64_t grown_bytes = now > start ? now - start : 0;
+        const int write_age_s = disk_write_age_seconds();
+        uint64_t qmp_rd = 0, qmp_wr = 0;
+        const bool qmp_ok = query_block_io_bytes(qmp_rd, qmp_wr);
+        if (now == 0) {
+            io_history.clear();
+        } else {
+            if (!io_history.empty() && qmp_ok && io_history.back().qmp_ok &&
+                (qmp_rd < io_history.back().qmp_rd || qmp_wr < io_history.back().qmp_wr)) {
+                // QEMU restarted and reset its block counters; restart the quiet-disk window.
+                io_history.clear();
+            }
+            io_history.push_back({t, now, qmp_rd, qmp_wr, qmp_ok});
+            while (io_history.size() >= 2 && (t - io_history[1].t) >= 300) {
+                io_history.pop_front();
+            }
+        }
+        const int recent_window_s = io_history.size() >= 2 ? (t - io_history.front().t) : 0;
+        const uint64_t recent_growth_bytes = (io_history.size() >= 2 && now >= io_history.front().disk_size)
+            ? (now - io_history.front().disk_size) : 0;
+        const bool qmp_window_valid = io_history.size() >= 2 && qmp_ok && io_history.front().qmp_ok &&
+            qmp_rd >= io_history.front().qmp_rd && qmp_wr >= io_history.front().qmp_wr;
+        const uint64_t recent_qmp_rd = qmp_window_valid ? (qmp_rd - io_history.front().qmp_rd) : 0;
+        const uint64_t recent_qmp_wr = qmp_window_valid ? (qmp_wr - io_history.front().qmp_wr) : 0;
+        const uint64_t effective_recent_writes = std::max(recent_growth_bytes, recent_qmp_wr);
+
         if (card.width > 0 && same_setup_card(card, previous_card)) {
             if (card_since < 0) card_since = t;
         } else {
@@ -594,7 +660,7 @@ bool Provisioner::step_wait_first_boot() {
         }
         const int stable_seconds = card_since < 0 ? 0 : t - card_since;
         if (captured && setup_card_means_finished(card, previous_card, frame_w, frame_h, terminal_up,
-                                                  now, grown_bytes, recent_growth_bytes, recent_window_s,
+                                                  now, grown_bytes, effective_recent_writes, recent_window_s,
                                                   stable_seconds)) {
             Sleep(2000);
             std::vector<uint8_t> confirmation; int cw = 0, ch = 0;
@@ -610,19 +676,24 @@ bool Provisioner::step_wait_first_boot() {
         previous_card = card;
 
         const double lit = captured ? frame_fraction_nonblack(frame, frame_w, frame_h) : -1.0;
-        if (captured && lit >= 0.0 && lit <= 0.005) {
+        const bool pure_black = captured && frame_is_pure_black(frame.data(), frame_w, frame_h);
+        if (pure_black) {
             if (black_since < 0) black_since = t;
         } else {
             black_since = -1;
         }
         const int black_seconds = black_since < 0 ? 0 : t - black_since;
-        if (black_screen_recovery_due(now, grown_bytes, recent_growth_bytes, recent_window_s,
-                                      black_seconds, black_recoveries)) {
+        const DiskActivityWindow io_win{
+            now, grown_bytes, recent_growth_bytes, recent_qmp_rd, recent_qmp_wr,
+            qmp_window_valid, recent_window_s, write_age_s
+        };
+        if (black_screen_recovery_due(io_win, pure_black, black_seconds, black_recoveries)) {
             ++black_recoveries;
             black_since = -1;
+            io_history.clear();
             previous_card = {};
             card_since = -1;
-            log("post-install display stayed black on a quiet disk; cold-restarting runtime to clear vGPU stall (attempt " +
+            log("post-install display stayed pure-black on an idle disk; cold-restarting runtime to clear vGPU stall (attempt " +
                 std::to_string(black_recoveries) + ")");
             restart_vm();
             continue;
@@ -637,8 +708,11 @@ bool Provisioner::step_wait_first_boot() {
             last_heartbeat_minute = t / 60;
             log("install heartbeat: " + std::to_string(t / 60) + "m, disk=" + std::to_string(now >> 20) +
                 " MiB (+" + std::to_string(recent_growth_bytes >> 10) + " KiB/" + std::to_string(recent_window_s) +
-                "s), lit=" + std::to_string(lit < 0 ? -1 : static_cast<int>(lit * 100)) +
-                "%, card=" + std::to_string(card.width) + "x" + std::to_string(card.height));
+                "s, wr=+" + std::to_string(recent_qmp_wr >> 10) + " KiB, rd=+" + std::to_string(recent_qmp_rd >> 10) +
+                " KiB, mtime=" + std::to_string(write_age_s) + "s), lit=" +
+                std::to_string(lit < 0 ? -1 : static_cast<int>(lit * 100)) +
+                "%, pure_black=" + std::to_string(pure_black ? 1 : 0) +
+                ", card=" + std::to_string(card.width) + "x" + std::to_string(card.height));
         }
         // A quiet qcow2 may still be actively written within already allocated blocks. Recovery
         // Terminal remaining on screen means startosinstall has not reached first boot yet.
@@ -744,9 +818,19 @@ Provisioner::SetupLock::SetupLock(const std::string& root) : path_(root + "\\run
 }
 Provisioner::SetupLock::~SetupLock() { std::error_code ec; fs::remove(path_, ec); }
 
-// Power off, wait until that QEMU is really gone (it holds the SSH port and the disk for a
-// moment after the stop), then start; a start that fails is retried.
+// Power off cleanly so QEMU flushes its qcow2 metadata caches before exiting (force-killing QEMU
+// drops in-memory qcow2 L2/refcount tables and corrupts APFS with error -69716), wait until QEMU
+// is really gone, then start; a start that fails is retried.
 bool Provisioner::restart_vm() {
+    {
+        wsm::core::QmpUnixClient q(vm_dir_ + "\\qmp.sock");
+        std::string r;
+        if (q.execute("{\"execute\":\"query-status\"}", r, 1500)) {
+            q.execute("{\"execute\":\"stop\"}", r, 15000);
+            q.execute("{\"execute\":\"quit\"}", r, 15000);
+            for (int i = 0; i < 20 && vm_running(); ++i) Sleep(500);
+        }
+    }
     reims("stop " + vm_ + " --force");
     for (int i = 0; i < 30 && vm_running(); ++i) Sleep(1000);
     Sleep(3000);
