@@ -1,6 +1,8 @@
 #pragma once
 #include <windows.h>
 #include <shlobj.h>
+#include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -68,6 +70,29 @@ inline bool save_wsm_root(const std::string& new_root) {
     if (!f) return false;
     f << new_root << "\n";
     return true;
+}
+
+inline constexpr uint16_t kDefaultDaemonPort = 17421;
+inline constexpr uint16_t kCandidateDaemonPorts[] = {17421, 17521, 17621, 27421, 37421};
+
+inline uint16_t resolve_daemon_port(const std::string& root = resolve_wsm_root()) {
+    std::ifstream f(std::filesystem::path(root) / "runtime" / "config" / "daemon-port");
+    std::string line;
+    if (std::getline(f, line)) {
+        long port = std::strtol(line.c_str(), nullptr, 10);
+        if (port >= 1024 && port <= 65535) return static_cast<uint16_t>(port);
+    }
+    return kDefaultDaemonPort;
+}
+
+inline bool save_daemon_port(uint16_t port, const std::string& root = resolve_wsm_root()) {
+    std::error_code ec;
+    const auto cfg_dir = std::filesystem::path(root) / "runtime" / "config";
+    std::filesystem::create_directories(cfg_dir, ec);
+    std::ofstream f(cfg_dir / "daemon-port", std::ios::trunc);
+    if (!f) return false;
+    f << port << "\n";
+    return static_cast<bool>(f);
 }
 
 // Auto-tunes guest vCPUs & RAM dynamically for ANY host PC (8 GB / 16 GB / 32 GB / 64 GB+)

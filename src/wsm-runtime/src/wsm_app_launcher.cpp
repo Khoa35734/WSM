@@ -13,6 +13,8 @@
 #include <shellapi.h>
 #include <commctrl.h>
 
+#include "wsm/paths.hpp"
+
 #include <filesystem>
 #include <string>
 
@@ -30,7 +32,7 @@ std::wstring exe_dir() {
 SOCKET connect_wsmd() {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return s;
-    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(17421);
+    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons(wsm::core::resolve_daemon_port());
     inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
     if (connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) { closesocket(s); return INVALID_SOCKET; }
     return s;
