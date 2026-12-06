@@ -8,6 +8,7 @@
 #include "wsm/qemu_extra_args.hpp"
 #include "wsm/guest_app_path.hpp"
 #include "wsm/runtime_storage.hpp"
+#include "wsm/runtime_acl.hpp"
 #include "wsm/recovery_script.hpp"
 #include "wsm/setup_resume.hpp"
 #include "wsm/ssh_tools.hpp"
@@ -475,6 +476,8 @@ bool Provisioner::step_create_runtime() {
         return false;
     }
     reims("set wsm-default --env REIMS_VGPU_WINDOW=1");
+    grant_current_user_full_control(runtime_storage_path(root_), true);
+    grant_current_user_full_control(vm_dir_, true);
     // Keep the entire 128 GiB qcow2 L2 metadata table (16 MiB) in RAM during installation so
     // macOS's ~200 GB of install I/O never thrashes NTFS with metadata seeks.
     apply_install_io_profile();

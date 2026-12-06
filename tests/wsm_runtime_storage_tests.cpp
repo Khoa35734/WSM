@@ -1,4 +1,5 @@
 #include "wsm/runtime_storage.hpp"
+#include "wsm/runtime_acl.hpp"
 #include <windows.h>
 #include <filesystem>
 #include <fstream>
@@ -14,6 +15,8 @@ int main() {
     if (!wsm::runtime::select_runtime_storage(root, target, error)) {
         std::cerr << error << '\n'; return 1;
     }
+    if (!wsm::runtime::has_current_user_full_control_ace(target, true) ||
+        !wsm::runtime::has_current_user_full_control_ace(target / "vms", true)) return 15;
     const auto vms = root / "runtime/reims-ctl/vms";
     std::ofstream(vms / "disk-test.txt") << "preserve";
     std::ofstream(root / "runtime/reims-ctl/installers/download-test.txt") << "download";

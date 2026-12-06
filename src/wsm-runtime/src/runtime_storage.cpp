@@ -1,4 +1,5 @@
 #include "wsm/runtime_storage.hpp"
+#include "wsm/runtime_acl.hpp"
 #include <windows.h>
 #include <winioctl.h>
 #include <fstream>
@@ -74,9 +75,11 @@ bool select_runtime_storage(const fs::path& root, const fs::path& destination, s
         if (!fs::is_empty(target)) { error = "Choose an empty folder for the new runtime."; return false; }
         const auto space = fs::space(target);
         if (space.available < 59700000000ull) { error = "The selected drive needs about 59.7 GB of free space."; return false; }
+        grant_current_user_full_control(target, true);
         const char* names[] = {"vms", "installers", "tmp"};
         for (size_t i = 0; i < 3; ++i) {
             fs::create_directories(target / names[i]);
+            grant_current_user_full_control(target / names[i], true);
             fs::create_directories(sources[i]);
             if (!junction(sources[i], target / names[i])) throw std::runtime_error("junction");
             created_links.push_back(sources[i]);

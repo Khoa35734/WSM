@@ -5,6 +5,8 @@
 #include "wsm/process_identity.hpp"
 #include "wsm/vm_health.hpp"
 #include "wsm/ssh_port.hpp"
+#include "wsm/runtime_acl.hpp"
+#include "wsm/runtime_storage.hpp"
 
 #include <windows.h>
 #include <psapi.h>
@@ -148,6 +150,26 @@ bool RuntimeHost::ensure_running(std::string& err, uint64_t* took_ms) {
         return done();
     }
     std::lock_guard<std::mutex> l(mu_);
+    grant_current_user_full_control(vm_dir_, true);
+    if (runtime_dir_has_access_denied(vm_dir_)) {
+        static int64_t last_acl_decline_ms = 0;
+        const fs::path storage_dir = runtime_storage_path(root_);
+        const fs::path repair_target = fs::exists(storage_dir) ? storage_dir : fs::path(vm_dir_);
+        grant_current_user_full_control(repair_target, true);
+        if (runtime_dir_has_access_denied(vm_dir_)) {
+            const int64_t now_tick = static_cast<int64_t>(GetTickCount64());
+            if (last_acl_decline_ms == 0 || now_tick - last_acl_decline_ms >= 30000) {
+                if (!repair_directory_acl_elevated(repair_target)) {
+                    last_acl_decline_ms = static_cast<int64_t>(GetTickCount64());
+                }
+            }
+            if (runtime_dir_has_access_denied(vm_dir_)) {
+                err = "Runtime files in " + repair_target.string() +
+                      " were created as Administrator and need permission repair. Approve the Windows permission prompt or run WSM once as Administrator.";
+                return false;
+            }
+        }
+    }
     // A PID may now belong to another program. Preserve its file for diagnostics, and
     // never let a stale PID prevent startup or cause an unrelated process to be stopped.
     if (!pid() && fs::exists(vm_dir_ + "\\qemu.pid")) {
@@ -155,9 +177,27 @@ bool RuntimeHost::ensure_running(std::string& err, uint64_t* took_ms) {
         if (qmp("{\"execute\":\"query-status\"}", reply, 500)) {
             err = "The runtime process identity couldn't be verified. Save a diagnostic report."; return false;
         }
-        std::error_code ec;
-        fs::rename(vm_dir_ + "\\qemu.pid", vm_dir_ + "\\qemu.pid.stale-" + std::to_string(GetTickCount64()), ec);
-        if (ec) { err = "WSM couldn't preserve the stale runtime process record."; return false; }
+        const fs::path pid_file = fs::path(vm_dir_) / "qemu.pid";
+        std::error_code sz_ec;
+        const uint64_t sz = fs::file_size(pid_file, sz_ec);
+        if (!sz_ec && sz == 0) {
+            DeleteFileW(pid_file.c_str());
+        } else {
+            DWORD pid_err = 0;
+            const fs::path stale_file = fs::path(vm_dir_) / ("qemu.pid.stale-" + std::to_string(GetTickCount64()));
+            if (!preserve_stale_pid_file(pid_file, stale_file, pid_err)) {
+                if (pid_err == ERROR_ACCESS_DENIED) {
+                    err = "Runtime files in " + vm_dir_ +
+                          " were created as Administrator and couldn't be updated. Approve the Windows permission prompt or run WSM once as Administrator.";
+                } else {
+                    err = "WSM couldn't preserve the stale runtime process record (Windows error " + std::to_string(pid_err) + ").";
+                }
+                return false;
+            }
+        }
+        for (const wchar_t* sock_name : {L"qmp.sock", L"wsm-in.sock", L"wsm-cap.sock"}) {
+            DeleteFileW((fs::path(vm_dir_) / sock_name).c_str());
+        }
     }
     apply_profile();
     ensure_free_ssh_port();

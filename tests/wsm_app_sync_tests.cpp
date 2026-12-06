@@ -22,6 +22,7 @@
 #include "wsm/ssh_port.hpp"
 #include "wsm/xip_support.hpp"
 #include "wsm/shell_integration.hpp"
+#include "wsm/runtime_acl.hpp"
 #include <windows.h>
 #include <cstdlib>
 #include <filesystem>
@@ -553,6 +554,38 @@ int main() {
         }
     }
     CHECK(has_xip_assoc);
+
+    // Runtime ACL and stale PID preservation tests
+    CHECK(!current_user_sid_string().empty());
+    const fs::path acl_dir = root / "acl-test";
+    fs::create_directories(acl_dir);
+    CHECK(grant_current_user_full_control(acl_dir, true));
+    CHECK(has_current_user_full_control_ace(acl_dir, true));
+    CHECK(!runtime_dir_has_access_denied(acl_dir));
+
+    const fs::path pid_p = acl_dir / "qemu.pid";
+    const fs::path stale1 = acl_dir / "qemu.pid.stale-1";
+    const fs::path stale2 = acl_dir / "qemu.pid.stale-2";
+    { std::ofstream(pid_p, std::ios::binary) << "8020\n"; }
+    DWORD pid_err = 999;
+    CHECK(preserve_stale_pid_file(pid_p, stale1, pid_err) && pid_err == ERROR_SUCCESS);
+    CHECK(!fs::exists(pid_p) && fs::exists(stale1));
+    { std::ifstream in(stale1, std::ios::binary); std::string s; std::getline(in, s); CHECK(s == "8020"); }
+
+    // Simulate a sharing violation (e.g. AV scanner holding the file without FILE_SHARE_DELETE)
+    { std::ofstream(pid_p, std::ios::binary) << "9042\n"; }
+    HANDLE lock_h = CreateFileW(pid_p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(lock_h != INVALID_HANDLE_VALUE);
+    pid_err = 999;
+    CHECK(preserve_stale_pid_file(pid_p, stale2, pid_err) && pid_err == ERROR_SUCCESS);
+    CloseHandle(lock_h);
+    CHECK(fs::exists(stale2));
+    { std::ifstream in(stale2, std::ios::binary); std::string s; std::getline(in, s); CHECK(s == "9042"); }
+    if (fs::exists(pid_p)) { CHECK(fs::file_size(pid_p) == 0); fs::remove(pid_p); }
+    fs::remove(stale1);
+    fs::remove(stale2);
+    fs::remove(acl_dir);
 
     fs::remove(programs / "Sketch.lnk"); fs::remove(programs / "Sketch (macOS).lnk");
     fs::remove(desktop / "Sketch.lnk"); fs::remove(desktop / "Sketch (macOS).lnk");
