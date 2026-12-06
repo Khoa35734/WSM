@@ -44,5 +44,25 @@ jobs:
           foreach ($file in @('LICENSE','NOTICE','SECURITY.md','CONTRIBUTING.md','SUPPORT.md','THIRD_PARTY_NOTICES.md','LICENSES/third-party/QEMU-COPYING.txt','LICENSES/third-party/GPL-2.0.txt','LICENSES/third-party/GPL-3.0.txt','LICENSES/third-party/LGPL-3.0.txt')) {
             if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing project notice: $file" }
           }
+      - name: Stage native binaries and runtime assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'build/ci/artifact'
+          New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/ui", "$stage/src/wsm-guest/agent", "$stage/src/wsm-guest/provision" | Out-Null
+          foreach ($exe in @('wsm.exe', 'wsmd.exe', 'WsmManager.exe', 'wsmlaunch.exe')) {
+            $src = Join-Path 'build/ci/bin/Release' $exe
+            if (!(Test-Path -LiteralPath $src -PathType Leaf)) { throw "Missing built binary: $src" }
+            Copy-Item -LiteralPath $src -Destination "$stage/bin/" -Force
+          }
+          Copy-Item -Path 'src/wsm-manager/*' -Destination "$stage/ui/" -Recurse -Force
+          Copy-Item -Path 'src/wsm-guest/agent/*' -Destination "$stage/src/wsm-guest/agent/" -Recurse -Force
+          Copy-Item -Path 'src/wsm-guest/provision/*' -Destination "$stage/src/wsm-guest/provision/" -Recurse -Force
+      - name: Upload WSM build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wsm-win64-patch
+          path: build/ci/artifact
+          retention-days: 14
       # These checks do not boot macOS, emulate hardware or validate real app/device behavior.
       # Relevant changes still require manual WSM testing before maintainer approval.
