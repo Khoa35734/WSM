@@ -50,7 +50,7 @@ https://github.com/user-attachments/assets/dc418428-faef-4d71-acfd-998a7267f0c0
 - **Individual app windows** — macOS applications appear alongside Windows applications, with their own taskbar icons.
 - **Native-style sizing and menus** — resize app windows from their edges; app scaling follows Windows display scaling, and the app's real File, Edit and View menus appear on hover.
 - **Fullscreen apps** — use the green window button, F11 or Alt+Enter; press Esc to return to the previous window size.
-- **App library and installation** — manage apps from WSM or open supported `.dmg`, `.pkg`, and `.app` files.
+- **App library and installation** — manage apps from WSM or open supported `.dmg`, `.pkg`, `.xip`, and `.app` files.
 - **System Apps folder** — 38 built-in macOS apps, including Finder, System Settings, Terminal, Activity Monitor, Console, Disk Utility, Calculator, Notes and Preview.
 - **Xcode workflows** — automated first-launch component setup and license handling, including after Xcode updates.
 - **GPU acceleration** — a virtual GPU exposes Metal support to the macOS runtime.

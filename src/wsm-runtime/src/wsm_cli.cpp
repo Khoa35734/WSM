@@ -6,15 +6,167 @@
 #include "wsm/app_registry.hpp"
 #include "wsm/shell_integration.hpp"
 #include "wsm/paths.hpp"
+#include "wsm/xip_support.hpp"
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
 #include <shlobj.h>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
+
+namespace {
+
+std::wstring cli_exe_dir() {
+    wchar_t buf[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    return std::filesystem::path(buf).parent_path().wstring();
+}
+
+std::string cli_wide_to_utf8(const wchar_t* w) {
+    if (!w || !*w) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string out(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::string cli_utf8_arg(int index, const char* fallback) {
+    int wargc = 0;
+    wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    std::string out;
+    if (wargv && index < wargc) out = cli_wide_to_utf8(wargv[index]);
+    if (wargv) LocalFree(wargv);
+    return out.empty() ? std::string(fallback ? fallback : "") : out;
+}
+
+SOCKET cli_connect_wsmd() {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return s;
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(17421);
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    if (connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    return s;
+}
+
+bool cli_ensure_wsmd() {
+    SOCKET s = cli_connect_wsmd();
+    if (s != INVALID_SOCKET) { closesocket(s); return true; }
+    std::wstring path = cli_exe_dir() + L"\\wsmd.exe";
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(path.c_str(), nullptr, nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS,
+                        nullptr, cli_exe_dir().c_str(), &si, &pi)) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    for (int i = 0; i < 100; ++i) {
+        Sleep(100);
+        s = cli_connect_wsmd();
+        if (s != INVALID_SOCKET) { closesocket(s); return true; }
+    }
+    return false;
+}
+
+std::string cli_http(const std::string& method, const std::string& path, const std::string& body, DWORD timeout_ms) {
+    SOCKET s = cli_connect_wsmd();
+    if (s == INVALID_SOCKET) return {};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+    std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+    if (!body.empty()) req += "Content-Type: text/plain\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+    req += "Connection: close\r\n\r\n" + body;
+    send(s, req.data(), static_cast<int>(req.size()), 0);
+    std::string resp;
+    char buf[4096];
+    int n = 0;
+    while ((n = recv(s, buf, sizeof(buf), 0)) > 0) resp.append(buf, n);
+    closesocket(s);
+    auto p = resp.find("\r\n\r\n");
+    return p == std::string::npos ? resp : resp.substr(p + 4);
+}
+
+std::string cli_json_field(const std::string& json, const std::string& key) {
+    auto k = json.find("\"" + key + "\":\"");
+    if (k == std::string::npos) return {};
+    k += key.size() + 4;
+    std::string out;
+    for (size_t i = k; i < json.size(); ++i) {
+        char c = json[i];
+        if (c == '"') return out;
+        if (c == '\\' && i + 1 < json.size()) {
+            c = json[++i];
+            if (c == 'n') c = '\n';
+            else if (c == 't') c = '\t';
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
+int cli_json_int(const std::string& json, const std::string& key) {
+    auto k = json.find("\"" + key + "\":");
+    return k == std::string::npos ? 0 : std::atoi(json.c_str() + k + key.size() + 3);
+}
+
+int install_via_wsmd_cli(const std::string& file_utf8) {
+    WSADATA w{};
+    if (WSAStartup(MAKEWORD(2, 2), &w) != 0) {
+        std::cerr << "Install failed: Winsock initialization failed.\n";
+        return 1;
+    }
+    struct WsaGuard { ~WsaGuard() { WSACleanup(); } } wsa_guard;
+    if (!cli_ensure_wsmd()) {
+        std::cerr << "Install failed: WSM service (wsmd.exe) could not be started.\n";
+        return 1;
+    }
+    std::string start_resp = cli_http("POST", "/api/apps/install", file_utf8, 60000);
+    if (start_resp.empty()) {
+        std::cerr << "Install failed: WSM service did not respond.\n";
+        return 1;
+    }
+    if (start_resp.find("\"ok\":false") != std::string::npos) {
+        std::cerr << "Install failed: " << cli_json_field(start_resp, "error") << "\n";
+        return 1;
+    }
+    int last_pct = -1;
+    std::string last_stage;
+    for (int i = 0; i < 7500; ++i) {
+        Sleep(1000);
+        std::string st = cli_http("GET", "/api/apps/install/status", {}, 10000);
+        if (st.empty()) continue;
+        int pct = cli_json_int(st, "percent");
+        std::string stage = cli_json_field(st, "stage");
+        if (pct != last_pct || stage != last_stage) {
+            std::cout << "[" << pct << "%] " << stage << "\n";
+            last_pct = pct;
+            last_stage = stage;
+        }
+        if (st.find("\"done\":true") != std::string::npos) {
+            if (st.find("\"ok\":true") != std::string::npos) {
+                std::cout << stage << "\n";
+                return 0;
+            }
+            std::string err = cli_json_field(st, "error");
+            std::cerr << "Install failed: " << (err.empty() ? "unknown error" : err) << "\n";
+            return 1;
+        }
+    }
+    std::cerr << "Install failed: timed out waiting for macOS installer.\n";
+    return 1;
+}
+
+} // namespace
 
 static void print_usage() {
     std::cout << "WSM — Windows Subsystem for macOS (CLI v0.1.0)\n"
@@ -23,10 +175,10 @@ static void print_usage() {
               << "  wsm vm-cmd              Print the configured QEMU WHPX + reims-vgpu command\n"
               << "  wsm inspect <path>      Inspect a macOS .app bundle or Mach-O binary\n"
               << "  wsm apps                List registered macOS applications\n"
-              << "  wsm import <path>       Import a macOS .app/.dmg/.pkg and create Start Menu shortcut\n"
-              << "  wsm open <path>         Handle double-clicked .dmg/.pkg/.app from Windows Explorer\n"
+              << "  wsm import <path>       Import a macOS .app/.dmg/.pkg/.xip and create Start Menu shortcut\n"
+              << "  wsm open <path>         Handle double-clicked .dmg/.pkg/.xip/.app from Windows Explorer\n"
               << "  wsm launch <bundle_id>  Auto-start WSM runtime and launch a registered macOS app\n"
-              << "  wsm register-shell      Register .dmg, .pkg, .app double-click handlers in Windows\n"
+              << "  wsm register-shell      Register .dmg, .pkg, .xip, .app double-click handlers in Windows\n"
               << "  wsm bench               Measure real DirectComposition full-frame & dirty-rect latency\n"
               << "  wsm compositor-verify   Verify hardware DirectComposition rootless surface\n"
               << "  wsm audio-verify        Verify WASAPI low-latency audio endpoint\n";
@@ -196,6 +348,10 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "import" && argc >= 3) {
+        const std::string arg_utf8 = cli_utf8_arg(2, argv[2]);
+        if (wsm::runtime::has_xip_extension(arg_utf8)) {
+            return install_via_wsmd_cli(arg_utf8);
+        }
         wsm::runtime::AppRegistry reg;
         reg.load();
         wsm::runtime::AppBundleInfo info;
@@ -217,7 +373,11 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "open" && argc >= 3) {
-        // Double-click handler for .dmg / .pkg / .app from Windows Explorer
+        // Double-click handler for .dmg / .pkg / .xip / .app from Windows Explorer
+        const std::string arg_utf8 = cli_utf8_arg(2, argv[2]);
+        if (wsm::runtime::has_xip_extension(arg_utf8)) {
+            return install_via_wsmd_cli(arg_utf8);
+        }
         wsm::runtime::AppRegistry reg;
         reg.load();
         wsm::runtime::AppBundleInfo info;
@@ -236,11 +396,15 @@ int main(int argc, char** argv) {
 
     if (cmd == "register-shell") {
         std::string err;
-        if (!wsm::runtime::register_windows_shell_associations(wsm::core::resolve_wsm_root() + "\\build\\native\\bin\\wsm.exe", err)) {
+        std::filesystem::path launcher = std::filesystem::path(cli_exe_dir()) / "wsmlaunch.exe";
+        if (!std::filesystem::exists(launcher)) {
+            launcher = std::filesystem::path(wsm::core::resolve_wsm_root()) / "build" / "native" / "bin" / "wsmlaunch.exe";
+        }
+        if (!wsm::runtime::register_windows_shell_associations(launcher.string(), err)) {
             std::cerr << "Shell registration failed: " << err << "\n";
             return 1;
         }
-        std::cout << "Registered Windows Explorer double-click handlers for .dmg, .pkg, and .app (HKCU).\n";
+        std::cout << "Registered Windows Explorer double-click handlers for .dmg, .pkg, .xip, and .app (HKCU).\n";
         return 0;
     }
 

@@ -40,3 +40,9 @@ if(WSM_TEST_BASH)
         "${CMAKE_CURRENT_SOURCE_DIR}/wsm-stage-installer-tests.sh"
         "${PROJECT_SOURCE_DIR}/src/wsm-guest/provision/wsm-stage-installer.sh")
 endif()
+find_program(WSM_TEST_ZSH NAMES zsh PATHS "${PROJECT_SOURCE_DIR}/toolchains/msys64/usr/bin" NO_DEFAULT_PATH)
+if(WSM_TEST_ZSH)
+    add_test(NAME wsm_install_xip_tests COMMAND "${WSM_TEST_ZSH}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/wsm-install-xip-tests.sh"
+        "${PROJECT_SOURCE_DIR}/src/wsm-guest/agent/wsm-install.sh")
+endif()

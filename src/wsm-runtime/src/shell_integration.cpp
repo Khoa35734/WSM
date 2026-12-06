@@ -257,14 +257,7 @@ void remove_app_shortcuts(const std::string& app_name, const std::string& bundle
 }
 
 bool register_windows_shell_associations(const std::string& wsm_exe_path, std::string& err) {
-    struct Assoc { const char* ext; const char* prog_id; const char* desc; };
-    const Assoc list[] = {
-        {".dmg", "WSM.MacDiskImage", "macOS Disk Image (WSM)"},
-        {".pkg", "WSM.MacPackage",   "macOS Installer Package (WSM)"},
-        {".app", "WSM.MacAppBundle", "macOS Application Bundle (WSM)"},
-    };
-
-    for (const auto& a : list) {
+    for (const auto& a : shell_association_specs()) {
         if (!set_hkcu_string(std::string("Software\\Classes\\") + a.ext, "", a.prog_id) ||
             !set_hkcu_string(std::string("Software\\Classes\\") + a.prog_id, "", a.desc) ||
             !set_hkcu_string(std::string("Software\\Classes\\") + a.prog_id + "\\shell\\open\\command",

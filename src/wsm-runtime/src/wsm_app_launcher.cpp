@@ -5,7 +5,7 @@
 // is asleep), and returns. If something goes wrong it says so in a normal Windows dialog.
 //
 //   wsmlaunch.exe <bundle-id>          open an installed Mac app
-//   wsmlaunch.exe --install <file>     install a .dmg/.pkg/.zip/.app (Explorer double-click)
+//   wsmlaunch.exe --install <file>     install a .dmg/.pkg/.xip/.zip/.app (Explorer double-click)
 //   wsmlaunch.exe --background         start WSM's service at sign-in (warms the runtime)
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -161,7 +161,7 @@ int install(const std::wstring& file) {
     if (tdi) {
         tdi(&c, nullptr, nullptr, nullptr);
     } else {
-        for (int i = 0; i < 3600 && ui.result.empty(); ++i) {
+        for (int i = 0; i < 7500 && ui.result.empty(); ++i) {
             Sleep(1000);
             std::string st = get("/api/apps/install/status");
             if (st.find("\"done\":true") != std::string::npos) ui.result = st;

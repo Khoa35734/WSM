@@ -1,7 +1,23 @@
 #pragma once
 #include <string>
+#include <vector>
 
 namespace wsm::runtime {
+
+struct ShellAssociationSpec {
+    const char* ext;
+    const char* prog_id;
+    const char* desc;
+};
+
+inline std::vector<ShellAssociationSpec> shell_association_specs() {
+    return {
+        {".dmg", "WSM.MacDiskImage",     "macOS Disk Image (WSM)"},
+        {".pkg", "WSM.MacPackage",       "macOS Installer Package (WSM)"},
+        {".xip", "WSM.MacSignedArchive", "macOS Signed Archive (WSM)"},
+        {".app", "WSM.MacAppBundle",     "macOS Application Bundle (WSM)"},
+    };
+}
 
 // Extracts the highest-resolution PNG chunk (ic10/ic09/ic08/ic07) from an Apple .icns file
 // and writes a valid Windows .ico file (PNG-in-ICO format supported since Windows Vista).
@@ -14,8 +30,8 @@ bool create_app_start_menu_shortcut(const std::string& app_name,
                                     const std::string& ico_path,
                                     std::string& out_lnk_path);
 
-// Registers HKCU\Software\Classes file associations for .dmg, .pkg, and .app
-// so double-clicking them in Windows Explorer invokes `wsm.exe open "%1"` (no admin required).
+// Registers HKCU\Software\Classes file associations for .dmg, .pkg, .xip, and .app
+// so double-clicking them in Windows Explorer invokes `wsmlaunch.exe --install "%1"` (no admin required).
 // Removes the Start menu and Desktop shortcuts of an app.
 void remove_app_shortcuts(const std::string& app_name, const std::string& bundle_id);
 

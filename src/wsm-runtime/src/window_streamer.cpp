@@ -1,5 +1,6 @@
 #include "wsm/child_processes.hpp"
 #include "wsm/window_streamer.hpp"
+#include "wsm/guest_app_path.hpp"
 #include "wsm/setup_assistant.hpp"
 #include "wsm/ssh_private_key.hpp"
 #include "wsm/ssh_tools.hpp"
@@ -322,6 +323,98 @@ int WindowStreamer::scp(const std::string& from, const std::string& to, uint32_t
 
 bool WindowStreamer::copy_to_guest(const std::string& local, const std::string& remote_rel) const {
     return scp(local, "wsm@127.0.0.1:" + remote_rel, 120 * 60 * 1000) == 0;   // a 12 GB Xcode archive on a slow disk
+}
+
+bool WindowStreamer::copy_file_to_guest_with_progress(
+    const std::filesystem::path& local_path,
+    const std::string& remote_rel,
+    uint32_t timeout_ms,
+    const std::function<void(uint64_t sent_bytes, uint64_t total_bytes)>& on_progress) const {
+    std::error_code ec;
+    const uint64_t total = std::filesystem::file_size(local_path, ec);
+    if (ec) return false;
+    std::ifstream in(local_path, std::ios::binary);
+    if (!in) return false;
+
+    const std::string rcmd = "cat > " + guest_shell_quote(remote_rel) +
+                             " && test \"$(stat -f %z " + guest_shell_quote(remote_rel) + ")\" = " +
+                             std::to_string(total);
+    const std::string cmd = ssh_tool_command("ssh") + " -T -o Compression=no -i " +
+                            quote_arg(ssh_private_key_path(root_)) +
+                            " -p " + std::to_string(runtime_ssh_port(root_)) +
+                            " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no"
+                            " -o UserKnownHostsFile=NUL -o LogLevel=ERROR -o ConnectTimeout=10"
+                            " -o ServerAliveInterval=10 -o ServerAliveCountMax=3 wsm@127.0.0.1 " +
+                            quote_arg(rcmd);
+    Proc p;
+    if (!spawn(cmd, p)) return false;
+
+    constexpr size_t kChunk = 256 * 1024;
+    std::vector<char> buf(kChunk);
+    uint64_t sent = 0;
+    const int64_t deadline = now_ms() + timeout_ms;
+    int64_t last_cb = 0;
+    if (on_progress) on_progress(0, total);
+
+    bool write_ok = true;
+    while (sent < total) {
+        in.read(buf.data(), static_cast<std::streamsize>(kChunk));
+        const std::streamsize got = in.gcount();
+        if (got <= 0) { write_ok = false; break; }
+        size_t off = 0;
+        const size_t want = static_cast<size_t>(got);
+        while (off < want) {
+            if (now_ms() > deadline) { write_ok = false; break; }
+            DWORD avail = 0, nread = 0;
+            char tmp[1024];
+            while (PeekNamedPipe(p.out_r, nullptr, 0, nullptr, &avail, nullptr) && avail > 0 &&
+                   ReadFile(p.out_r, tmp, sizeof(tmp), &nread, nullptr) && nread > 0) {}
+            DWORD written = 0;
+            if (!WriteFile(p.in_w, buf.data() + off, static_cast<DWORD>(want - off), &written, nullptr) ||
+                written == 0) {
+                write_ok = false;
+                break;
+            }
+            off += written;
+            sent += written;
+            last_activity_ms_.store(now_ms());
+            const int64_t t = now_ms();
+            if (on_progress && (t - last_cb >= 250 || sent == total)) {
+                last_cb = t;
+                on_progress(sent, total);
+            }
+        }
+        if (!write_ok) break;
+    }
+
+    CloseHandle(p.in_w);
+    p.in_w = nullptr;
+
+    if (!write_ok || sent != total) {
+        TerminateProcess(p.process, 255);
+        close_proc(p);
+        guest_exec("rm -f " + guest_shell_quote(remote_rel), nullptr, 10000);
+        return false;
+    }
+
+    DWORD avail = 0, nread = 0;
+    char tmp[1024];
+    while (WaitForSingleObject(p.process, 50) != WAIT_OBJECT_0) {
+        while (PeekNamedPipe(p.out_r, nullptr, 0, nullptr, &avail, nullptr) && avail > 0 &&
+               ReadFile(p.out_r, tmp, sizeof(tmp), &nread, nullptr) && nread > 0) {}
+        if (now_ms() > deadline) { TerminateProcess(p.process, 255); break; }
+    }
+    while (PeekNamedPipe(p.out_r, nullptr, 0, nullptr, &avail, nullptr) && avail > 0 &&
+           ReadFile(p.out_r, tmp, sizeof(tmp), &nread, nullptr) && nread > 0) {}
+    DWORD code = 255;
+    GetExitCodeProcess(p.process, &code);
+    close_proc(p);
+    last_activity_ms_.store(now_ms());
+    if (code != 0) {
+        guest_exec("rm -f " + guest_shell_quote(remote_rel), nullptr, 10000);
+        return false;
+    }
+    return true;
 }
 
 bool WindowStreamer::copy_from_guest(const std::string& remote, const std::string& local) const {

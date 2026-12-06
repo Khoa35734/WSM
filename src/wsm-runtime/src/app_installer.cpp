@@ -1,9 +1,12 @@
 #include "wsm/app_installer.hpp"
 #include "wsm/guest_app_path.hpp"
+#include "wsm/runtime_storage.hpp"
 #include "wsm/shell_integration.hpp"
+#include "wsm/xip_support.hpp"
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <filesystem>
@@ -69,14 +72,6 @@ std::wstring widen(const std::string& s, UINT cp) {
     return w;
 }
 
-std::string narrow_utf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n > 0 ? n : 0), '\0');
-    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
-}
-
 // The file as Windows knows it: UTF-8 first, then the ANSI code page (older callers).
 fs::path resolve_local(const std::string& utf8) {
     std::error_code ec;
@@ -99,11 +94,6 @@ std::string utf8_stem(const std::string& path) {
     std::string n = utf8_filename(path);
     const auto dot = n.find_last_of('.');
     return dot == std::string::npos || dot == 0 ? n : n.substr(0, dot);
-}
-
-bool ascii_only(const std::wstring& w) {
-    for (wchar_t c : w) if (c > 126 || c < 32) return false;
-    return true;
 }
 
 int run_hidden_w(std::wstring cmdline, DWORD timeout_ms) {
@@ -221,9 +211,20 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
     struct Release { std::atomic<bool>& b; ~Release() { b.store(false); } } release{busy_};
     std::error_code ec;
     fs::path source;
+    bool is_dir = false;
+    bool is_xip = false;
+    uint64_t source_bytes = 0;
+    std::string display_name;
     if (!builtin) {
         source = path.empty() ? fs::path() : resolve_local(path);
         if (source.empty() || !fs::exists(source, ec)) { fail("That file couldn't be found. It may have been moved."); return; }
+        is_dir = fs::is_directory(source, ec);
+        display_name = utf8_filename(path);
+        is_xip = !is_dir && has_xip_extension(display_name);
+        if (!is_dir) {
+            source_bytes = fs::file_size(source, ec);
+            if (ec) source_bytes = 0;
+        }
     }
 
     // 1. Runtime awake and reachable.
@@ -238,6 +239,37 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
         if (!up) Sleep(2000);
     }
     if (!up) { fail("The macOS runtime didn't respond. Try again in a minute."); return; }
+
+    if (is_xip && source_bytes > 0) {
+        set(10, "Checking free disk space");
+        std::string df_out;
+        uint64_t guest_used = 0, guest_avail = 0;
+        if (streamer_.guest_exec("df -Pk /System/Volumes/Data", &df_out, 15000) == 0 &&
+            parse_df_pk_output(df_out, guest_used, guest_avail)) {
+            const uint64_t need_guest = required_xip_guest_free_bytes(source_bytes);
+            if (guest_avail < need_guest) {
+                fail("Not enough free space in the macOS runtime to install " + display_name +
+                     " (needs about " + format_bytes_human(need_guest) + " free, " +
+                     format_bytes_human(guest_avail) + " available). Try Settings > Free up space or remove unused Mac apps.");
+                return;
+            }
+        }
+        const fs::path root_path(widen(root_, CP_UTF8));
+        const fs::path rt_dir = runtime_storage_path(root_path);
+        const fs::path qcow2 = rt_dir / "vms" / "wsm-default" / "disk.qcow2";
+        const uint64_t qcow2_bytes = fs::exists(qcow2, ec) ? fs::file_size(qcow2, ec) : 0;
+        const fs::path probe_dir = fs::exists(rt_dir, ec) ? rt_dir : root_path;
+        ULARGE_INTEGER host_avail{};
+        if (GetDiskFreeSpaceExW(probe_dir.c_str(), &host_avail, nullptr, nullptr)) {
+            const uint64_t need_host = required_xip_host_free_bytes(source_bytes, qcow2_bytes, guest_used);
+            if (host_avail.QuadPart < need_host) {
+                fail("Not enough free disk space on Windows to unpack " + display_name +
+                     " (needs about " + format_bytes_human(need_host) + " free, " +
+                     format_bytes_human(host_avail.QuadPart) + " available).");
+                return;
+            }
+        }
+    }
 
     const std::string inbox = "Library/Caches/WSM/inbox";
     streamer_.guest_exec("mkdir -p ~/" + inbox + " ~/Library/Caches/WSM/icons", nullptr, 20000);
@@ -254,58 +286,64 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
         // names arrive unchanged and shell metacharacters remain inside the quoted argument.
         install_cmd = "printf %s " + guest_command_base64(command) + " | base64 -D | zsh";
     } else {
-    // 2. Copy in. A folder (.app on Windows) is packed first; it can't be copied as one file.
-    const std::string display_name = utf8_filename(path);
-    set(20, "Copying " + display_name);
-    std::string local, remote_name;
-    std::string tmp_pack;     // removed after the copy
-    const std::wstring staging_dir = widen(root_, CP_ACP) + L"\\cache\\tmp\\wsm-import";
-    fs::create_directories(staging_dir, ec);
-    if (fs::is_directory(source, ec)) {
-        // tar runs with the wide command line, so the source folder may have any name.
-        const std::wstring pack = staging_dir + L"\\wsm-pack-" + std::to_wstring(GetTickCount64()) + L".tar";
-        std::wstring cmd = L"C:\\Windows\\System32\\tar.exe -cf \"" + pack + L"\" -C \"" +
+    // 2. Copy in. A folder (.app on Windows) is packed first; regular files stream directly over SSH
+    //    stdin so any Unicode path or drive copies without duplicating large archives on Windows.
+    set(15, "Copying " + display_name);
+    fs::path transfer_src = source;
+    fs::path tmp_pack;
+    std::string remote_name = safe_remote_name(display_name);
+    if (is_dir) {
+        const fs::path staging_dir = fs::path(widen(root_, CP_UTF8)) / "cache" / "tmp" / "wsm-import";
+        fs::create_directories(staging_dir, ec);
+        const fs::path pack = staging_dir / (L"wsm-pack-" + std::to_wstring(GetTickCount64()) + L".tar");
+        std::wstring cmd = L"C:\\Windows\\System32\\tar.exe -cf \"" + pack.wstring() + L"\" -C \"" +
                            source.parent_path().wstring() + L"\" \"" + source.filename().wstring() + L"\"";
         if (run_hidden_w(cmd, 10 * 60 * 1000) != 0) { fail("The app folder couldn't be packed for copying."); return; }
-        tmp_pack = narrow_utf8(pack);
-        local = fs::path(pack).string();
-        remote_name = safe_remote_name(display_name) + ".tar";
-    } else if (ascii_only(source.wstring())) {
-        local = source.string();
-        remote_name = safe_remote_name(display_name);
-    } else {
-        // scp gets an ANSI command line: hand it an ASCII name for the same file. A hard link
-        // costs nothing on the same volume; elsewhere the file is copied once.
-        const std::wstring ext = source.extension().wstring();
-        const std::wstring staged = staging_dir + L"\\import-" + std::to_wstring(GetTickCount64()) +
-                                    (ascii_only(ext) ? ext : std::wstring());
-        if (!CreateHardLinkW(staged.c_str(), source.c_str(), nullptr) &&
-            !CopyFileExW(source.c_str(), staged.c_str(), nullptr, nullptr, nullptr, 0)) {
-            fail("The file couldn't be prepared for copying. Check that there is free space on the WSM drive."); return;
-        }
-        tmp_pack = narrow_utf8(staged);
-        local = fs::path(staged).string();
-        remote_name = safe_remote_name(display_name);
+        tmp_pack = pack;
+        transfer_src = pack;
+        remote_name += ".tar";
     }
-    bool copied = streamer_.copy_to_guest(local, inbox + "/" + remote_name);
-    if (!tmp_pack.empty()) fs::remove(fs::path(widen(tmp_pack, CP_UTF8)), ec);
+    const bool copied = streamer_.copy_file_to_guest_with_progress(
+        transfer_src, inbox + "/" + remote_name, 120 * 60 * 1000,
+        [&](uint64_t sent, uint64_t total) {
+            const std::string label = total >= (64ULL << 20)
+                ? ("Copying " + display_name + " (" + format_bytes_human(sent) + " / " + format_bytes_human(total) + ")")
+                : ("Copying " + display_name);
+            set(copy_progress_percent(sent, total), label);
+        });
+    if (!tmp_pack.empty()) fs::remove(tmp_pack, ec);
     if (!copied) { fail("The file couldn't be copied into the macOS runtime."); return; }
 
     // 3. Install inside macOS.
-    set(45, "Installing");
+    set(48, is_xip ? ("Verifying and unpacking " + utf8_stem(path)) : std::string("Installing"));
     install_cmd = "zsh ~/Library/Caches/WSM/wsm-install.sh ~/" + inbox + "/" + remote_name + " ~/Library/Caches/WSM/icons; "
                   "rc=$?; rm -f ~/" + inbox + "/" + remote_name + "; exit $rc";
     }
     struct Found { std::string id, name, ver, app, png; };
     std::vector<Found> found;
     std::string last_error;
+    int unpack_pct = 50;
+    std::string current_stage = is_xip ? ("Verifying and unpacking " + utf8_stem(path)) : std::string("Installing");
     int rc = streamer_.guest_exec(
         install_cmd,
         nullptr, 120 * 60 * 1000,   // Xcode: unpacking a .xip and its first-launch setup
         [&](const std::string& line) {
-            if (line.rfind("STAGE ", 0) == 0) set(60, line.substr(6));
-            else if (line.rfind("ERROR ", 0) == 0) last_error = line.substr(6);
-            else if (line.rfind("APP ", 0) == 0) {
+            if (line.rfind("PROGRESS_KB ", 0) == 0) {
+                std::istringstream iss(line.substr(12));
+                uint64_t used_kb = 0, xip_kb = 0;
+                if (iss >> used_kb >> xip_kb) {
+                    unpack_pct = xip_unpack_progress_percent(used_kb, xip_kb);
+                    set(unpack_pct, current_stage);
+                }
+            } else if (line.rfind("STAGE ", 0) == 0) {
+                current_stage = line.substr(6);
+                int pct = is_xip ? std::max(unpack_pct, 50) : 60;
+                if (current_stage.rfind("Preparing Xcode", 0) == 0) pct = 82;
+                else if (current_stage == "Finishing") pct = 84;
+                set(pct, current_stage);
+            } else if (line.rfind("ERROR ", 0) == 0) {
+                last_error = line.substr(6);
+            } else if (line.rfind("APP ", 0) == 0) {
                 auto f = split(line.substr(4), '\t');
                 if (f.size() >= 5 && !f[0].empty()) found.push_back({f[0], f[1], f[2], f[3], f[4]});
             }
@@ -343,6 +381,26 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
         create_app_start_menu_shortcut(a.name, a.id, fs::exists(ico, ec) ? ico : std::string(), lnk);
         ids.push_back(a.id);
         names.push_back(a.name);
+    }
+    if (!builtin && !ids.empty()) {
+        std::lock_guard<std::mutex> lk(registry_mu_);
+        const fs::path hidden_path = fs::path(widen(root_, CP_UTF8)) / "runtime" / "config" / "hidden-apps.txt";
+        if (fs::exists(hidden_path, ec)) {
+            std::ifstream in(hidden_path);
+            std::vector<std::string> kept;
+            bool changed = false;
+            for (std::string l; std::getline(in, l);) {
+                if (!l.empty() && l.back() == '\r') l.pop_back();
+                if (l.empty()) continue;
+                if (std::find(ids.begin(), ids.end(), l) != ids.end()) { changed = true; continue; }
+                kept.push_back(l);
+            }
+            in.close();
+            if (changed) {
+                std::ofstream out(hidden_path, std::ios::trunc);
+                for (const auto& k : kept) out << k << "\n";
+            }
+        }
     }
     {
         std::lock_guard<std::mutex> lk(mu_);

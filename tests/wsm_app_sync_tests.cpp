@@ -20,6 +20,8 @@
 #include "wsm/window_focus.hpp"
 #include "wsm/updater.hpp"
 #include "wsm/ssh_port.hpp"
+#include "wsm/xip_support.hpp"
+#include "wsm/shell_integration.hpp"
 #include <windows.h>
 #include <cstdlib>
 #include <filesystem>
@@ -499,6 +501,59 @@ int main() {
     CHECK(change_runtime_password_with_runner(root.string(), "fourth password 000", error, fake_guest));
     CHECK(!fs::exists(pending_file));
     CHECK(read_runtime_password(root.string(), value, error) && value == "fourth password 000");
+
+    // XIP extension detection, disk space estimates, progress mapping, uninstall policy, shell specs
+    CHECK(has_xip_extension("Xcode_16.2.xip"));
+    CHECK(has_xip_extension("  \"D:\\Tải về\\Xcode 16.XIP\"  "));
+    CHECK(!has_xip_extension(".xip"));
+    CHECK(!has_xip_extension("Xcode.xip.zip"));
+    CHECK(!has_xip_extension(""));
+
+    uint64_t df_used = 0, df_avail = 0;
+    CHECK(parse_df_pk_output(
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+        "/dev/disk3s5 134217728 20971520 104857600 17% /System/Volumes/Data\n",
+        df_used, df_avail));
+    CHECK(df_used == (20971520ULL << 10) && df_avail == (104857600ULL << 10));
+    CHECK(parse_df_pk_output(
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\r\n"
+        "APFS Volume 1000 400 600 40% /System/Volumes/Data\r\n",
+        df_used, df_avail));
+    CHECK(df_used == (400ULL << 10) && df_avail == (600ULL << 10));
+    CHECK(!parse_df_pk_output("invalid output", df_used, df_avail));
+
+    const uint64_t xip_10g = 10ULL << 30;
+    CHECK(required_xip_guest_free_bytes(xip_10g) == (35ULL << 30) + (512ULL << 20));
+    CHECK(required_xip_host_free_bytes(xip_10g, 20ULL << 30, 20ULL << 30) == (35ULL << 30) + (512ULL << 20));
+    CHECK(required_xip_host_free_bytes(xip_10g, 60ULL << 30, 20ULL << 30) == (1ULL << 30));
+
+    CHECK(copy_progress_percent(0, 100) == 15);
+    CHECK(copy_progress_percent(50, 100) == 30);
+    CHECK(copy_progress_percent(100, 100) == 45);
+    CHECK(xip_unpack_progress_percent(0, 1000) == 50);
+    CHECK(xip_unpack_progress_percent(1400, 1000) == 65);
+    CHECK(xip_unpack_progress_percent(5000, 1000) == 80);
+
+    CHECK(is_builtin_system_app_id("com.apple.Safari"));
+    CHECK(is_builtin_system_app_id("com.apple.AppStore"));
+    CHECK(!is_builtin_system_app_id("com.apple.dt.Xcode"));
+    CHECK(!is_builtin_system_app_id("com.apple.garageband10"));
+    CHECK(can_uninstall_guest_app("com.apple.dt.Xcode", "/Applications/Xcode.app"));
+    CHECK(can_uninstall_guest_app("com.apple.garageband10", "/Applications/GarageBand.app"));
+    CHECK(can_uninstall_guest_app("com.example.app", "/Applications/Alice's App.app"));
+    CHECK(!can_uninstall_guest_app("com.apple.Safari", "/Applications/Safari.app"));
+    CHECK(!can_uninstall_guest_app("com.apple.Notes", "/System/Applications/Notes.app"));
+    CHECK(!can_uninstall_guest_app("com.example.sub", "/Applications/Utilities/Foo.app"));
+    CHECK(!can_uninstall_guest_app("com.example.bad", "/Applications/../tmp/Xcode.app"));
+
+    bool has_xip_assoc = false;
+    for (const auto& spec : shell_association_specs()) {
+        if (std::string(spec.ext) == ".xip" && std::string(spec.prog_id) == "WSM.MacSignedArchive") {
+            has_xip_assoc = true;
+        }
+    }
+    CHECK(has_xip_assoc);
+
     fs::remove(programs / "Sketch.lnk"); fs::remove(programs / "Sketch (macOS).lnk");
     fs::remove(desktop / "Sketch.lnk"); fs::remove(desktop / "Sketch (macOS).lnk");
     fs::remove(programs / L"Čarobnjak.lnk"); fs::remove(desktop / L"Čarobnjak.lnk");

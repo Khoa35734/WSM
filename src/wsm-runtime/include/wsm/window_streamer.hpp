@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <set>
@@ -56,6 +57,11 @@ public:
               bool counts_as_activity = true);
     // Copies a file into / out of the runtime user's home (remote paths relative to $HOME).
     bool copy_to_guest(const std::string& local, const std::string& remote_rel) const;
+    bool copy_file_to_guest_with_progress(
+        const std::filesystem::path& local_path,
+        const std::string& remote_rel,
+        uint32_t timeout_ms,
+        const std::function<void(uint64_t sent_bytes, uint64_t total_bytes)>& on_progress = {}) const;
     bool copy_from_guest(const std::string& remote, const std::string& local) const;
     // Shared clipboard (text). on_guest_clipboard is called when a Mac app copies text;
     // set_guest_clipboard puts Windows' clipboard text on the Mac pasteboard.

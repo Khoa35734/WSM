@@ -184,7 +184,7 @@ const VIEWS = {
         <span class="burst">${bits}</span>
       </div>
       <h2>You're all set</h2>
-      <p class="lede">The macOS runtime is ready. Open any .dmg, .pkg or .zip, or drop it on WSM, and it installs with an icon on your Desktop.</p>`;
+      <p class="lede">The macOS runtime is ready. Open any .dmg, .pkg, .xip or .zip, or drop it on WSM, and it installs with an icon on your Desktop.</p>`;
     foot(["Open WSM", () => (location.href = "/"), true]);
   },
 };

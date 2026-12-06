@@ -1,7 +1,7 @@
 #pragma once
 // AppInstaller — "drop a Mac app on WSM and it's installed".
 //
-// Takes any .dmg, .pkg/.mpkg, .zip, .tar(.gz) or .app on Windows and:
+// Takes any .dmg, .pkg/.mpkg, .xip, .zip, .tar(.gz) or .app on Windows and:
 //   1. wakes the macOS runtime (boot, or resume when paused),
 //   2. copies the file into it over SSH,
 //   3. installs it *inside* macOS (wsm-install.sh: hdiutil/ditto/installer), which keeps code

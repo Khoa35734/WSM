@@ -177,7 +177,7 @@ function installTile(job) {
     $("shelf").appendChild(node);
   }
   node.style.setProperty("--p", job.percent || 0);
-  node.querySelector(".tile-name").textContent = (job.file || "App").replace(/\.(dmg|pkg|mpkg|zip|tgz|tar|gz|app)$/i, "");
+  node.querySelector(".tile-name").textContent = (job.file || "App").replace(/\.(dmg|pkg|mpkg|xip|zip|tgz|tar|gz|app)$/i, "");
   node.querySelector(".tile-note").textContent = job.stage || "Installing…";
 }
 

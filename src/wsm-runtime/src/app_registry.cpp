@@ -1,5 +1,6 @@
 #include "wsm/paths.hpp"
 #include "wsm/app_registry.hpp"
+#include "wsm/xip_support.hpp"
 
 #include <windows.h>
 
@@ -342,6 +343,10 @@ bool AppRegistry::register_app(const std::string& raw_path, AppBundleInfo& out, 
     };
 
     if (fs::is_regular_file(path)) {
+        if (has_xip_extension(path)) {
+            err = "Apple .xip archives must be installed inside the macOS runtime (use WSM Manager, wsmlaunch --install, or wsm open/import with wsmd) to verify Apple's signature and preserve app bundles.";
+            return false;
+        }
         // Also stage original package into W:\Applications (F:\WSM\fs\Applications) for native guest-side installation
         std::error_code copy_ec;
         fs::create_directories(wsm::core::resolve_wsm_root() + "\\fs\\Applications", copy_ec);

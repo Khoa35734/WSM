@@ -16,6 +16,8 @@
 #include "wsm/runtime_host.hpp"
 #include "wsm/window_streamer.hpp"
 #include "wsm/app_installer.hpp"
+#include "wsm/guest_app_path.hpp"
+#include "wsm/xip_support.hpp"
 #include "wsm/diagnostic_output.hpp"
 #include "wsm/reims_registry.hpp"
 #include "wsm/usb_passthrough.hpp"
@@ -109,10 +111,10 @@ std::string pick_macos_file_dialog() {
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = owner;
-        ofn.lpstrFilter = L"macOS Apps & Installers (*.dmg;*.pkg;*.zip;*.gz;*.tgz;*.mpkg)\0*.dmg;*.pkg;*.zip;*.gz;*.tgz;*.mpkg\0All Files (*.*)\0*.*\0";
+        ofn.lpstrFilter = L"macOS Apps & Installers (*.dmg;*.pkg;*.xip;*.zip;*.gz;*.tgz;*.mpkg)\0*.dmg;*.pkg;*.xip;*.zip;*.gz;*.tgz;*.mpkg\0All Files (*.*)\0*.*\0";
         ofn.lpstrFile = file_buf;
         ofn.nMaxFile = MAX_PATH * 4;
-        ofn.lpstrTitle = L"Select a macOS Application (.dmg, .pkg, .zip)";
+        ofn.lpstrTitle = L"Select a macOS Application (.dmg, .pkg, .xip, .zip)";
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
         if (GetOpenFileNameW(&ofn)) {
             int len = WideCharToMultiByte(CP_UTF8, 0, file_buf, -1, nullptr, 0, nullptr, nullptr);
@@ -851,7 +853,7 @@ int main() {
                     size_t bar = l.rfind("APP|", 0) == 0 ? l.find('|', 4) : std::string::npos;
                     if (bar != std::string::npos) present.insert(l.substr(4, bar - 4));
                 }
-                for (auto& h : hidden) if (h.rfind("com.apple.", 0) == 0 || present.count(h)) keep.insert(h);
+                for (auto& h : hidden) if (wsm::runtime::is_builtin_system_app_id(h) || present.count(h)) keep.insert(h);
                 if (keep.size() != hidden.size()) {
                     std::ofstream o(hidden_file, std::ios::trunc);
                     for (auto& h : keep) o << h << "\n";
@@ -1561,14 +1563,16 @@ int main() {
             wsm::runtime::AppBundleInfo gone;
             if (apps.find(app_id, gone)) {
                 wsm::runtime::remove_app_shortcuts(gone.name, gone.id);
-                // Remove the app from the runtime too (only bundles WSM installed in /Applications).
-                // Apps that ship with macOS (Safari, …) are only taken off the library.
-                if (gone.id.rfind("com.apple.", 0) != 0 &&
-                    gone.bundle_path.rfind("/Applications/", 0) == 0 && gone.bundle_path.find("..") == std::string::npos &&
-                    gone.bundle_path.size() > 18 && gone.bundle_path.find('\'') == std::string::npos) {
-                    std::string b = gone.bundle_path;
-                    std::thread([&streamer, b] {
-                        streamer.quick("pkill -f '" + b + "/Contents/MacOS/'; sudo rm -rf '" + b + "'", nullptr, 60000);
+                // Remove the app from the runtime too (user-installed bundles in /Applications,
+                // including Apple apps such as Xcode; built-in macOS apps stay in macOS).
+                if (wsm::runtime::can_uninstall_guest_app(gone.id, gone.bundle_path)) {
+                    const std::string q = wsm::runtime::guest_shell_quote(gone.bundle_path);
+                    const std::string q_exec = wsm::runtime::guest_shell_quote(gone.bundle_path + "/Contents/MacOS/");
+                    std::thread([&streamer, q, q_exec] {
+                        const std::string cmd = "b=" + q + "; pkill -f " + q_exec + " 2>/dev/null; "
+                            "if [ ! -L \"$b\" ]; then r=$(cd -P -- \"$b\" 2>/dev/null && pwd -P); "
+                            "case \"$r\" in /Applications/*.app|/System/Volumes/Data/Applications/*.app) sudo rm -rf -- \"$b\" ;; esac; fi";
+                        streamer.guest_exec("printf %s " + wsm::runtime::guest_command_base64(cmd) + " | base64 -D | zsh", nullptr, 5 * 60 * 1000);
                     }).detach();
                 }
                 std::error_code rec;
